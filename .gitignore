@@ -1,0 +1,10 @@
+bin/*/*
+!bin/*/.gitkeep
+*.o
+*.kev
+stm32/**/Debug/
+stm32/**/Release/
+server/__pycache__/
+server/.venv/
+*.pem
+*.key
