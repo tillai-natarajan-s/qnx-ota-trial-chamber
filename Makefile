@@ -1,9 +1,11 @@
 # Top-level Makefile
-# Usage (from cmd after C:\qnx800\qnxsdp-env.bat):
-#   make                          -> x86_64 (QNX VM), SIM=1
+# Usage (Windows: cmd, after C:\qnx800\qnxsdp-env.bat):
+#   make                          -> x86_64 QNX VM, simulated actuator (SIM=1)
+#   make MONOLITHIC=1             -> baseline: no guard between sender and drivectl
 #   make TARGET=aarch64le SIM=0   -> Raspberry Pi 5
-#   make MONOLITHIC=1             -> baseline build (librx inside drivectl, no guard)
 #   make clean
+# Host self-test (any PC with gcc, no QNX needed):
+#   make hosttest
 
 TARGET     ?= x86_64
 SIM        ?= 1
@@ -21,20 +23,34 @@ endif
 OUT   = bin/$(TARGET)
 MODS  = drivectl step_rm uart_gw firewall shadow contractd verdictd otaguard evidence hmi
 BINS  = $(addprefix $(OUT)/,$(MODS))
+
+C     = src/common
 LIBRX = src/librx/librx.c
+HDRS  = $(wildcard $(C)/*.h) src/librx/librx.h
 
 all: $(BINS)
 
-# drivectl and shadow link librx
-$(OUT)/drivectl: src/drivectl/main.c $(LIBRX)
-	$(CC) $(CFLAGS) -o $@ $^
-$(OUT)/shadow: src/shadow/main.c $(LIBRX)
-	$(CC) $(CFLAGS) -o $@ $^
+$(OUT)/drivectl: src/drivectl/main.c $(LIBRX) $(C)/util.c $(HDRS)
+	$(CC) $(CFLAGS) -o $@ src/drivectl/main.c $(LIBRX) $(C)/util.c
+$(OUT)/step_rm: src/step_rm/main.c $(C)/util.c $(HDRS)
+	$(CC) $(CFLAGS) -o $@ src/step_rm/main.c $(C)/util.c
+$(OUT)/uart_gw: src/uart_gw/main.c $(C)/frame.c $(C)/tbmsim.c $(C)/util.c $(HDRS)
+	$(CC) $(CFLAGS) -o $@ src/uart_gw/main.c $(C)/frame.c $(C)/tbmsim.c $(C)/util.c
+$(OUT)/firewall: src/firewall/main.c $(C)/util.c $(HDRS)
+	$(CC) $(CFLAGS) -o $@ src/firewall/main.c $(C)/util.c
+$(OUT)/shadow: src/shadow/main.c $(LIBRX) $(HDRS)
+	$(CC) $(CFLAGS) -o $@ src/shadow/main.c $(LIBRX)
 
-$(OUT)/%: src/%/main.c
+$(OUT)/%: src/%/main.c $(HDRS)
 	$(CC) $(CFLAGS) -o $@ $<
 
 clean:
 	-rm -f $(BINS)
 
-.PHONY: all clean
+# ---- host self-test: codec + librx + software sender, plain gcc ----
+hosttest:
+	gcc -Wall -O2 -Isrc/common -Isrc/librx -o tests/host_test tests/host_test.c \
+	    $(C)/frame.c $(C)/tbmsim.c $(LIBRX)
+	./tests/host_test
+
+.PHONY: all clean hosttest

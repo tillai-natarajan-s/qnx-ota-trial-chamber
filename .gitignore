@@ -8,3 +8,5 @@ server/__pycache__/
 server/.venv/
 *.pem
 *.key
+tests/host_test
+tests/host_test.exe
