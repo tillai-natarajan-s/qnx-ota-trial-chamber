@@ -1,7 +1,7 @@
 # Top-level Makefile
 # Usage (Windows: cmd, after C:\qnx800\qnxsdp-env.bat):
 #   make                          -> x86_64 QNX VM, simulated actuator (SIM=1)
-#   make MONOLITHIC=1             -> baseline: no guard between sender and drivectl
+#   make baseline                 -> no-guard baseline binaries in bin/x86_64-mono (for the side-by-side demo)
 #   make TARGET=aarch64le SIM=0   -> Raspberry Pi 5
 #   make clean
 # Host self-test (any PC with gcc, no QNX needed):
@@ -20,7 +20,11 @@ ifeq ($(MONOLITHIC),1)
 CFLAGS += -DMONOLITHIC
 endif
 
+ifeq ($(MONOLITHIC),1)
+OUT   = bin/$(TARGET)-mono
+else
 OUT   = bin/$(TARGET)
+endif
 MODS  = drivectl step_rm uart_gw firewall shadow contractd verdictd otaguard evidence hmi
 BINS  = $(addprefix $(OUT)/,$(MODS))
 
@@ -29,6 +33,14 @@ LIBRX = src/librx/librx.c
 HDRS  = $(wildcard $(C)/*.h) src/librx/librx.h
 
 all: $(BINS)
+
+$(OUT):
+	mkdir -p $@
+$(BINS): | $(OUT)
+
+# baseline = today's vehicle: same code, no guard. Builds into bin/<target>-mono
+baseline:
+	$(MAKE) MONOLITHIC=1 $(addprefix bin/$(TARGET)-mono/,drivectl step_rm uart_gw firewall)
 
 $(OUT)/drivectl: src/drivectl/main.c $(LIBRX) $(C)/util.c $(HDRS)
 	$(CC) $(CFLAGS) -o $@ src/drivectl/main.c $(LIBRX) $(C)/util.c
@@ -67,4 +79,4 @@ hosttest:
 	gcc -Wall -O2 -Isrc/common -Isrc/evidence -o tests/record_test tests/record_test.c src/evidence/record.c $(C)/sha256.c
 	python3 tests/verify_bundle.py $$(./tests/record_test otg-demo-key) otg-demo-key
 
-.PHONY: all clean hosttest
+.PHONY: all clean hosttest baseline
