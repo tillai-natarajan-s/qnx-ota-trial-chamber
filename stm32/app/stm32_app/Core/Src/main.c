@@ -304,10 +304,16 @@ int main(void)
     uint32_t last_connection = HAL_GetTick();
     uint32_t last_remote = HAL_GetTick();
     uint32_t last_update = HAL_GetTick();
+    uint32_t last_state_step = HAL_GetTick();
 
     while (1)
     {
         uint32_t now = HAL_GetTick();
+
+        if ((uint32_t)(now - last_state_step) >= 4000) {
+            last_state_step = now;
+            current_update_state = (uint8_t)((current_update_state + 1U) & 0x03U);
+        }
 
         if ((uint32_t)(now - last_heartbeat) >= 100)
         {
