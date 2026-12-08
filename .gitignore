@@ -17,3 +17,4 @@ tests/contract_test.exe
 tests/record_test
 tests/record_test.exe
 tests/bundle.json
+*.db
