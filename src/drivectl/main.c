@@ -80,7 +80,7 @@ int main(int argc, char *argv[])
     uint64_t period_ns = (uint64_t)period_ms * 1000000ull;
     uint64_t expected = now_ns() + period_ns;
     uint64_t lat_max = 0, loops = 0, last_stat = now_ms();
-    uint32_t pull_err = 0;
+    uint32_t pull_err = 0, safe_flag = 0, mode_now = 0;
 
 #ifdef MONOLITHIC
     LOG("drivectl", "up (MONOLITHIC baseline), core 0, FIFO 60, %d ms loop", period_ms);
@@ -105,6 +105,9 @@ int main(int argc, char *argv[])
             pull_err++;
             rep.n = 0;
         }
+        safe_flag = rep.safe_defaults; mode_now = rep.mode;
+        /* safe_defaults: the firewall holds a candidate in trial; rx keeps its last
+         * validated command, so the wheel keeps doing exactly what it was doing */
         for (uint32_t i = 0; i < rep.n && i < BATCH_MAX; i++)
             rx_feed(&rx, &rep.f[i]);                     /* librx: the code under suspicion */
 
@@ -122,10 +125,12 @@ int main(int argc, char *argv[])
         /* 4. once a second: status */
         if (!quiet && now_ms() - last_stat >= 1000) {
             last_stat = now_ms();
-            printf("[drivectl] loops=%llu lat_max=%llu us | TBM v%u.%u slot %c | cmds=%u target=%u rpm profile=%s | pull_err=%u\n",
+            printf("[drivectl] loops=%llu lat_max=%llu us | TBM v%u.%u slot %c | cmds=%u target=%u rpm profile=%s | fw=%s%s | pull_err=%u\n",
                    (unsigned long long)loops, (unsigned long long)(lat_max / 1000u),
                    rx.tbm_ver_major, rx.tbm_ver_minor, rx.tbm_slot ? 'B' : 'A',
-                   rx.cmds_applied, rx.target_rpm, rx.profile ? rx.profile->name : "-", pull_err);
+                   rx.cmds_applied, rx.target_rpm, rx.profile ? rx.profile->name : "-",
+                   mode_now == FW_TRIAL ? "TRIAL" : mode_now == FW_ACTIVE_NEW ? "ACTIVE_NEW" : "NORMAL",
+                   safe_flag ? " HOLD-LAST-VALIDATED" : "", pull_err);
             fflush(stdout);
             lat_max = 0;
         }

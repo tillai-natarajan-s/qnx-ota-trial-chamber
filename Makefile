@@ -36,10 +36,12 @@ $(OUT)/step_rm: src/step_rm/main.c $(C)/util.c $(HDRS)
 	$(CC) $(CFLAGS) -o $@ src/step_rm/main.c $(C)/util.c
 $(OUT)/uart_gw: src/uart_gw/main.c $(C)/frame.c $(C)/tbmsim.c $(C)/util.c $(HDRS)
 	$(CC) $(CFLAGS) -o $@ src/uart_gw/main.c $(C)/frame.c $(C)/tbmsim.c $(C)/util.c
-$(OUT)/firewall: src/firewall/main.c $(C)/util.c $(HDRS)
-	$(CC) $(CFLAGS) -o $@ src/firewall/main.c $(C)/util.c
-$(OUT)/shadow: src/shadow/main.c $(LIBRX) $(HDRS)
-	$(CC) $(CFLAGS) -o $@ src/shadow/main.c $(LIBRX)
+$(OUT)/firewall: src/firewall/main.c $(C)/fwpolicy.c $(C)/util.c $(HDRS)
+	$(CC) $(CFLAGS) -o $@ src/firewall/main.c $(C)/fwpolicy.c $(C)/util.c
+$(OUT)/shadow: src/shadow/main.c $(LIBRX) $(C)/util.c $(HDRS)
+	$(CC) $(CFLAGS) -o $@ src/shadow/main.c $(LIBRX) $(C)/util.c
+$(OUT)/verdictd: src/verdictd/main.c $(C)/fwpolicy.c $(C)/util.c $(HDRS)
+	$(CC) $(CFLAGS) -o $@ src/verdictd/main.c $(C)/fwpolicy.c $(C)/util.c
 
 $(OUT)/%: src/%/main.c $(HDRS)
 	$(CC) $(CFLAGS) -o $@ $<
@@ -52,5 +54,8 @@ hosttest:
 	gcc -Wall -O2 -Isrc/common -Isrc/librx -o tests/host_test tests/host_test.c \
 	    $(C)/frame.c $(C)/tbmsim.c $(LIBRX)
 	./tests/host_test
+	gcc -Wall -O2 -Isrc/common -o tests/fwpolicy_test tests/fwpolicy_test.c \
+	    $(C)/fwpolicy.c $(C)/frame.c $(C)/tbmsim.c
+	./tests/fwpolicy_test
 
 .PHONY: all clean hosttest

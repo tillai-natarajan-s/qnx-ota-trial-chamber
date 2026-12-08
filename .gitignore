@@ -10,3 +10,5 @@ server/.venv/
 *.key
 tests/host_test
 tests/host_test.exe
+tests/fwpolicy_test
+tests/fwpolicy_test.exe

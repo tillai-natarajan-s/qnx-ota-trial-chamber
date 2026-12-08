@@ -291,7 +291,7 @@ int main(int argc, char *argv[])
     /* finer timer resolution so sub-millisecond pulse periods are honoured */
     struct _clockperiod cp = { (unsigned long)clk_ns, 0 };
     if (ClockPeriod(CLOCK_REALTIME, &cp, NULL, 0) == -1)
-        perror("step_rm: ClockPeriod (run as root for sub-ms timing)");
+        LOG("step_rm", "ClockPeriod not available here (%s): running at default timer resolution", strerror(errno));
 
     if (hw_init() == -1) return 1;
 

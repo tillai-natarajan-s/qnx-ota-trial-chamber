@@ -8,6 +8,12 @@
  *   uart_gw -d /dev/ser2            real STM32 on a serial port
  *   uart_gw -g 1|2|3                built-in software sender (v1 / v2 / v3)
  *   options: -b baud (115200)  -v (print every frame)
+ *            -u V:T   (with -g) simulate an OTA update: switch the sender to
+ *                     version V after T seconds
+ *
+ * Also receives the guard's decision from verdictd (MT_GW_GUARD) and passes it
+ * to the telematics module as frame 0x7E0 (GUARD_CMD). With the software
+ * sender, ROLLBACK reverts it to the previous version.
  */
 #include <stdio.h>
 #include <stddef.h>
@@ -18,6 +24,7 @@
 #include <errno.h>
 #include <termios.h>
 #include <sched.h>
+#include <pthread.h>
 #include <sys/neutrino.h>
 #include <sys/dispatch.h>
 #include "proto.h"
@@ -30,6 +37,35 @@ static int fw_coid = -1;
 static int verbose = 0;
 static msg_batch_t batch;
 static uint32_t sent_frames, send_errors;
+static int serial_fd = -1;                   /* real STM32 link (for GUARD_CMD), -1 in generator mode */
+static volatile int rollback_req;
+static uint8_t guard_seq;
+
+/* verdictd -> uart_gw: forward the decision to the telematics module */
+static void *guard_thread(void *arg)
+{
+    name_attach_t *att = (name_attach_t *)arg;
+    for (;;) {
+        union { struct _pulse pulse; msg_guard_t g; } m;
+        int rcvid = MsgReceive(att->chid, &m, sizeof m, NULL);
+        if (rcvid == -1) continue;
+        if (rcvid == 0) { if (m.pulse.code == _PULSE_CODE_DISCONNECT) ConnectDetach(m.pulse.scoid); continue; }
+        if (m.g.type != MT_GW_GUARD) { MsgError(rcvid, ENOSYS); continue; }
+
+        LOG("uart_gw", "guard decision from verdictd: %s v%u.%u",
+            m.g.cmd == GC_ACCEPT ? "ACCEPT" : "ROLLBACK", m.g.vmajor, m.g.vminor);
+        if (m.g.cmd == GC_ROLLBACK) rollback_req = 1;
+        if (serial_fd != -1) {
+            frame_t f; memset(&f, 0, sizeof f);
+            f.id = ID_GUARD_CMD; f.len = GC_LEN; f.seq = guard_seq++; f.mf = 0x01;
+            f.data[0] = m.g.cmd; f.data[1] = m.g.vmajor; f.data[2] = m.g.vminor;
+            uint8_t wire[FRAME_MAX_WIRE]; size_t w = frame_encode(&f, wire);
+            if (write(serial_fd, wire, w) != (ssize_t)w) perror("uart_gw: write GUARD_CMD");
+        }
+        MsgReply(rcvid, EOK, NULL, 0);
+    }
+    return NULL;
+}
 
 static int fw_connect(void)
 {
@@ -88,6 +124,7 @@ static void run_serial(const char *dev, speed_t baud)
 {
     int fd = open_serial(dev, baud);
     if (fd == -1) exit(1);
+    serial_fd = fd;
     LOG("uart_gw", "reading %s at %lu baud", dev, (unsigned long)baud);
     frame_dec_t dec; frame_dec_init(&dec);
     uint8_t buf[256];
@@ -110,14 +147,27 @@ static void run_serial(const char *dev, speed_t baud)
 
 /* software sender: frames are encoded to wire bytes and decoded again,
  * so the full byte path (CRC, framing) is exercised exactly as with the STM32 */
-static void run_generator(int version)
+static void run_generator(int version, int upd_ver, int upd_after_s)
 {
     tbmsim_t sim; tbmsim_init(&sim, version, now_ms());
+    int prev_ver = version;
+    uint64_t t_start = now_ms();
     frame_dec_t dec; frame_dec_init(&dec);
     LOG("uart_gw", "software telematics sender v%d", version);
     struct timespec next; clock_gettime(CLOCK_MONOTONIC, &next);
     uint64_t last_stat = now_ms();
     for (;;) {
+        if (upd_ver && now_ms() - t_start >= (uint64_t)upd_after_s * 1000u) {
+            LOG("uart_gw", "OTA UPDATE: telematics module switches v%d -> v%d", version, upd_ver);
+            prev_ver = version; version = upd_ver; upd_ver = 0;
+            tbmsim_init(&sim, version, now_ms());
+        }
+        if (rollback_req) {
+            rollback_req = 0;
+            LOG("uart_gw", "ROLLBACK: telematics module reverts v%d -> v%d", version, prev_ver);
+            version = prev_ver;
+            tbmsim_init(&sim, version, now_ms());
+        }
         frame_t out[16];
         int n = tbmsim_poll(&sim, now_ms(), out, 16);
         for (int i = 0; i < n; i++) {
@@ -140,14 +190,16 @@ static void run_generator(int version)
 int main(int argc, char *argv[])
 {
     const char *dev = NULL; int gen = 0; long baud = UART_BAUD; int c;
-    while ((c = getopt(argc, argv, "d:g:b:v")) != -1) {
+    int upd_ver = 0, upd_after = 0;
+    while ((c = getopt(argc, argv, "d:g:b:vu:")) != -1) {
         switch (c) {
         case 'd': dev = optarg; break;
         case 'g': gen = atoi(optarg); break;
         case 'b': baud = atol(optarg); break;
         case 'v': verbose = 1; break;
+        case 'u': if (sscanf(optarg, "%d:%d", &upd_ver, &upd_after) != 2) { fprintf(stderr, "-u V:T\n"); return 1; } break;
         default:
-            fprintf(stderr, "usage: uart_gw -d /dev/serN | -g 1|2|3  [-b baud] [-v]\n");
+            fprintf(stderr, "usage: uart_gw -d /dev/serN | -g 1|2|3  [-u V:T] [-b baud] [-v]\n");
             return 1;
         }
     }
@@ -159,7 +211,11 @@ int main(int argc, char *argv[])
     if (fw_connect() == -1) { fprintf(stderr, "uart_gw: firewall '%s' not found\n", NAME_FIREWALL); return 1; }
     LOG("uart_gw", "connected to firewall");
 
-    if (gen) run_generator(gen);
+    name_attach_t *gatt = name_attach(NULL, NAME_GW, 0);
+    if (gatt) { pthread_t th; pthread_create(&th, NULL, guard_thread, gatt); pthread_detach(th); }
+    else perror("uart_gw: name_attach (guard channel)");
+
+    if (gen) run_generator(gen, upd_ver, upd_after);
     else     run_serial(dev, (speed_t)baud);
     return 0;
 }
