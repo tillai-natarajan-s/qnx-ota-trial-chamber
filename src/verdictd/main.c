@@ -44,7 +44,8 @@ static int trial_ms = 8000, min_cmds = 3, use_contract = 1;
 static const char *shadow_path = "./shadow";
 static const char *log_path = "verdicts.jsonl";
 
-static int self_coid = -1, fw_coid = -1, gw_coid = -1, cd_coid = -1;
+static int self_coid = -1, fw_coid = -1, gw_coid = -1, cd_coid = -1, ev_coid = -1;
+static int last_signal;
 static uint64_t t_next_cq;
 static char contract_note[160];
 
@@ -59,6 +60,22 @@ static int connect_lazy(int *coid, const char *name)
 {
     if (*coid == -1) *coid = name_open(name, 0);
     return *coid;
+}
+
+/* report a lifecycle event to evidence (best effort, never blocks the verdict) */
+static void ev_send(int kind, int accept, const char *reason, const char *contract)
+{
+    if (connect_lazy(&ev_coid, NAME_EVIDENCE) == -1) return;
+    msg_ev_t e;
+    memset(&e, 0, sizeof e);
+    e.type = MT_EV_EVENT; e.kind = (uint8_t)kind; e.accept = (uint8_t)accept;
+    e.vmajor = cand.major; e.vminor = cand.minor; e.vslot = cand.slot;
+    e.signal = (uint8_t)last_signal;
+    e.frames = last_rep.frames; e.cmds_ok = last_rep.cmds_ok;
+    e.trial_ms = trial_active || kind == EV_VERDICT ? (uint32_t)(now_ms() - t_start) : 0;
+    if (reason)   snprintf(e.reason, sizeof e.reason, "%s", reason);
+    if (contract) snprintf(e.contract, sizeof e.contract, "%s", contract);
+    if (MsgSend(ev_coid, &e, sizeof e, NULL, 0) == -1) { name_close(ev_coid); ev_coid = -1; }
 }
 
 /* ask contractd; 0 on success */
@@ -131,6 +148,7 @@ static void finish(int accept, const char *reason)
         last_rep.frames, last_rep.cmds_ok, (unsigned long long)(now_ms() - t_start));
     LOG("verdictd", "contract: %s", contract_note[0] ? contract_note : "(not consulted)");
     log_verdict(accept ? "ACCEPT" : "REJECT", reason);
+    ev_send(EV_VERDICT, accept, reason, contract_note);
     if (accept) {
         set_fw_mode(FW_ACTIVE_NEW, VERDICT_ACCEPT, cand);
         guard_cmd(GC_ACCEPT, cand);
@@ -189,11 +207,13 @@ int main(int argc, char *argv[])
                                 (uint8_t)VER_SLOT(msg.pulse.value.sival_int));
                 memset(&last_rep, 0, sizeof last_rep);
                 contract_note[0] = 0;
+                last_signal = 0;
                 trial_active = 1;
                 t_next_cq = now_ms() + 600;
                 t_start = now_ms(); t_deadline = t_start + (uint64_t)trial_ms;
                 LOG("verdictd", "TRIAL start for v%u.%u/%c, starting shadow chamber",
                     cand.major, cand.minor, cand.slot ? 'B' : 'A');
+                ev_send(EV_TRIAL_START, 0, "candidate quarantined, shadow chamber started", NULL);
                 start_shadow();
                 if (sh_pid == 0) finish(0, "trial chamber could not be started (fail-safe reject)");
                 break;
@@ -202,11 +222,17 @@ int main(int argc, char *argv[])
                 int st = msg.pulse.value.sival_int;
                 if (!trial_active) break;               /* we ended it ourselves */
                 char why[96];
+                if (WIFSIGNALED(st)) last_signal = WTERMSIG(st);
                 if (WIFSIGNALED(st))
                     snprintf(why, sizeof why, "shadow chamber killed by signal %d (%s) - candidate traffic faults the receiver",
                              WTERMSIG(st), WTERMSIG(st) == SIGSEGV ? "SIGSEGV" : strsignal(WTERMSIG(st)));
                 else
                     snprintf(why, sizeof why, "shadow chamber exited early (status %d)", WEXITSTATUS(st));
+                if (use_contract) {                       /* record the independent contract view too */
+                    reply_contract_t r;
+                    if (contract_query(&r) == 0) snprintf(contract_note, sizeof contract_note, "%s", r.reason);
+                    else snprintf(contract_note, sizeof contract_note, "contract checker unreachable");
+                }
                 finish(0, why);
                 break;
             }
@@ -240,6 +266,7 @@ int main(int argc, char *argv[])
                 if (t_normalize && now_ms() >= t_normalize) {
                     t_normalize = 0;
                     set_fw_mode(FW_NORMAL, VERDICT_NONE, cand);
+                    ev_send(EV_ACTIVE_NORMAL, 1, "new version active, firewall back to NORMAL", NULL);
                 }
                 break;
             }
@@ -248,8 +275,8 @@ int main(int argc, char *argv[])
 
         if (msg.type == _IO_CONNECT) { MsgReply(rcvid, EOK, NULL, 0); continue; }
         if (msg.type == MT_SH_REPORT) {
-            if (trial_active) last_rep = msg.rep;
             MsgReply(rcvid, EOK, NULL, 0);
+            if (trial_active) { last_rep = msg.rep; ev_send(EV_SHADOW, 0, NULL, NULL); }
         } else MsgError(rcvid, ENOSYS);
     }
 }

@@ -39,6 +39,19 @@ static msg_batch_t batch;
 static uint32_t sent_frames, send_errors;
 static int serial_fd = -1;                   /* real STM32 link (for GUARD_CMD), -1 in generator mode */
 static volatile int rollback_req;
+static volatile int release_req;             /* OEM release command (version major), 0 = none */
+static int ev_coid = -1;
+
+static void ev_send(int kind, int vmaj, int accept, const char *reason)
+{
+    if (ev_coid == -1) ev_coid = name_open(NAME_EVIDENCE, 0);
+    if (ev_coid == -1) return;
+    msg_ev_t e;
+    memset(&e, 0, sizeof e);
+    e.type = MT_EV_EVENT; e.kind = (uint8_t)kind; e.vmajor = (uint8_t)vmaj; e.accept = (uint8_t)accept;
+    if (reason) snprintf(e.reason, sizeof e.reason, "%s", reason);
+    if (MsgSend(ev_coid, &e, sizeof e, NULL, 0) == -1) { name_close(ev_coid); ev_coid = -1; }
+}
 static uint8_t guard_seq;
 
 /* verdictd -> uart_gw: forward the decision to the telematics module */
@@ -46,10 +59,21 @@ static void *guard_thread(void *arg)
 {
     name_attach_t *att = (name_attach_t *)arg;
     for (;;) {
-        union { struct _pulse pulse; msg_guard_t g; } m;
+        union { struct _pulse pulse; uint16_t type; msg_guard_t g; msg_update_t u; } m;
         int rcvid = MsgReceive(att->chid, &m, sizeof m, NULL);
         if (rcvid == -1) continue;
         if (rcvid == 0) { if (m.pulse.code == _PULSE_CODE_DISCONNECT) ConnectDetach(m.pulse.scoid); continue; }
+        if (m.type == _IO_CONNECT) { MsgReply(rcvid, EOK, NULL, 0); continue; }
+        if (m.type == MT_GW_UPDATE) {
+            MsgReply(rcvid, EOK, NULL, 0);
+            if (serial_fd != -1) {
+                LOG("uart_gw", "OEM release v%u.%u received; real module is updated by otaguard (not by uart_gw)", m.u.vmajor, m.u.vminor);
+            } else {
+                LOG("uart_gw", "OEM release v%u.%u received from server", m.u.vmajor, m.u.vminor);
+                release_req = m.u.vmajor;
+            }
+            continue;
+        }
         if (m.g.type != MT_GW_GUARD) { MsgError(rcvid, ENOSYS); continue; }
 
         LOG("uart_gw", "guard decision from verdictd: %s v%u.%u",
@@ -63,6 +87,8 @@ static void *guard_thread(void *arg)
             if (write(serial_fd, wire, w) != (ssize_t)w) perror("uart_gw: write GUARD_CMD");
         }
         MsgReply(rcvid, EOK, NULL, 0);
+        ev_send(EV_GUARD_SENT, m.g.vmajor, m.g.cmd,
+                serial_fd != -1 ? "GUARD_CMD 0x7E0 sent to telematics module" : "guard decision applied to software sender");
     }
     return NULL;
 }
@@ -157,14 +183,22 @@ static void run_generator(int version, int upd_ver, int upd_after_s)
     struct timespec next; clock_gettime(CLOCK_MONOTONIC, &next);
     uint64_t last_stat = now_ms();
     for (;;) {
+        if (release_req) {                                /* OEM pushed a version from the server */
+            if (release_req != version) { upd_ver = release_req; upd_after_s = 0; t_start = now_ms(); }
+            release_req = 0;
+        }
         if (upd_ver && now_ms() - t_start >= (uint64_t)upd_after_s * 1000u) {
             LOG("uart_gw", "OTA UPDATE: telematics module switches v%d -> v%d", version, upd_ver);
+            char r[64]; snprintf(r, sizeof r, "telematics module installed v%d.0 (was v%d.0)", upd_ver, version);
+            ev_send(EV_OTA_START, upd_ver, 0, r);
             prev_ver = version; version = upd_ver; upd_ver = 0;
             tbmsim_init(&sim, version, now_ms());
         }
         if (rollback_req) {
             rollback_req = 0;
             LOG("uart_gw", "ROLLBACK: telematics module reverts v%d -> v%d", version, prev_ver);
+            char r[64]; snprintf(r, sizeof r, "telematics module reverted to v%d.0", prev_ver);
+            ev_send(EV_ROLLBACK, prev_ver, 0, r);
             version = prev_ver;
             tbmsim_init(&sim, version, now_ms());
         }

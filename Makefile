@@ -42,6 +42,8 @@ $(OUT)/shadow: src/shadow/main.c $(LIBRX) $(C)/util.c $(HDRS)
 	$(CC) $(CFLAGS) -o $@ src/shadow/main.c $(LIBRX) $(C)/util.c
 $(OUT)/contractd: src/contractd/main.c src/contractd/contract.c src/contractd/contract.h $(C)/fwpolicy.c $(C)/util.c $(HDRS)
 	$(CC) $(CFLAGS) -Isrc/contractd -o $@ src/contractd/main.c src/contractd/contract.c $(C)/fwpolicy.c $(C)/util.c -lm
+$(OUT)/evidence: src/evidence/main.c src/evidence/record.c src/evidence/record.h $(C)/sha256.c $(C)/util.c $(HDRS)
+	$(CC) $(CFLAGS) -Isrc/evidence -o $@ src/evidence/main.c src/evidence/record.c $(C)/sha256.c $(C)/util.c -lsocket
 $(OUT)/verdictd: src/verdictd/main.c $(C)/fwpolicy.c $(C)/util.c $(HDRS)
 	$(CC) $(CFLAGS) -o $@ src/verdictd/main.c $(C)/fwpolicy.c $(C)/util.c
 
@@ -62,5 +64,7 @@ hosttest:
 	gcc -Wall -O2 -Isrc/common -Isrc/contractd -o tests/contract_test tests/contract_test.c \
 	    src/contractd/contract.c $(C)/fwpolicy.c $(C)/frame.c $(C)/tbmsim.c -lm
 	./tests/contract_test
+	gcc -Wall -O2 -Isrc/common -Isrc/evidence -o tests/record_test tests/record_test.c src/evidence/record.c $(C)/sha256.c
+	python3 tests/verify_bundle.py $$(./tests/record_test otg-demo-key) otg-demo-key
 
 .PHONY: all clean hosttest

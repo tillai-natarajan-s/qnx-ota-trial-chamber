@@ -14,3 +14,6 @@ tests/fwpolicy_test
 tests/fwpolicy_test.exe
 tests/contract_test
 tests/contract_test.exe
+tests/record_test
+tests/record_test.exe
+tests/bundle.json

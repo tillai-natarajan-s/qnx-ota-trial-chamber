@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OTA Trial Chamber · OEM Release Gate</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="mark" aria-hidden="true"></span><span class="name">OTA Trial Chamber</span><span class="sep"></span><span class="sub">OEM Release Gate</span></div>
+  <div class="tb">
+    <div class="tb-item"><span class="tb-l">Vehicle</span><select id="veh" aria-label="Vehicle"></select></div>
+    <div class="tb-item"><span class="tb-l">Link</span><span id="link" class="tag">No vehicle</span></div>
+    <div class="tb-item"><span class="tb-l">Target</span><span id="src" class="tb-v">—</span></div>
+    <div class="tb-item"><span class="tb-l">UTC</span><span id="clock" class="tb-v mono">—</span></div>
+  </div>
+</header>
+
+<nav class="side" aria-label="Views">
+  <a href="#monitor" data-view="monitor" class="nav"><span class="ni">01</span>Trial Monitor</a>
+  <a href="#releases" data-view="releases" class="nav"><span class="ni">02</span>Releases</a>
+  <a href="#evidence" data-view="evidence" class="nav"><span class="ni">03</span>Evidence</a>
+  <a href="#health" data-view="health" class="nav"><span class="ni">04</span>Vehicle Health</a>
+  <div class="side-foot">
+    <div><span class="muted">Signing key</span> <span id="keyid" class="mono">—</span></div>
+    <div><span class="muted">Server</span> <span id="srvver" class="mono">—</span></div>
+  </div>
+</nav>
+
+<main id="main">
+
+<!-- ============================================================ TRIAL MONITOR -->
+<section id="v-monitor" class="view">
+  <div class="page-head">
+    <div><h1>Trial Monitor</h1><p class="desc">Receiver-side validation of telematics firmware before it reaches the drive controller.</p></div>
+  </div>
+
+  <div id="m-empty" class="empty hidden">
+    <div class="empty-t">No vehicle connected</div>
+    <div class="empty-d">Start the QNX target (<span class="mono">sh run_day4.sh live</span>) or the simulator (<span class="mono">python simvehicle.py</span>). The vehicle appears here within a second of its first telemetry message.</div>
+  </div>
+
+  <div id="m-body">
+    <div class="strip">
+      <div class="cell"><div class="cl">Firewall mode</div><div class="cv" id="m-mode">—</div><div class="cs" id="m-mode-s">—</div></div>
+      <div class="cell"><div class="cl">Validated firmware</div><div class="cv mono" id="m-val">—</div><div class="cs" id="m-val-s">Running on telematics module</div></div>
+      <div class="cell"><div class="cl">Candidate</div><div class="cv mono" id="m-cand">—</div><div class="cs" id="m-cand-s">No candidate</div></div>
+      <div class="cell"><div class="cl">Drive controller</div><div class="cv" id="m-drv">—</div><div class="cs" id="m-drv-s">—</div></div>
+      <div class="cell"><div class="cl">Wheel speed</div><div class="cv mono" id="m-rpm">—</div><div class="cs" id="m-rpm-s">—</div></div>
+    </div>
+
+    <div class="panel">
+      <div class="ph"><span class="pt">Release lifecycle</span><span class="pm mono" id="m-cycle">—</span></div>
+      <ol class="phases" id="m-phases">
+        <li data-i="0"><span class="pn">1</span><span class="pl">Validated firmware running</span></li>
+        <li data-i="1"><span class="pn">2</span><span class="pl">Update installed on module</span></li>
+        <li data-i="2"><span class="pn">3</span><span class="pl">Trial: candidate quarantined</span></li>
+        <li data-i="3"><span class="pn">4</span><span class="pl">Verdict</span></li>
+        <li data-i="4"><span class="pn">5</span><span class="pl" id="m-final">Activated / rolled back</span></li>
+      </ol>
+      <div class="tbar"><div class="tbar-track"><div class="tbar-fill" id="m-tfill"></div><div class="tbar-mark" id="m-tmark"></div></div>
+        <div class="tbar-t"><span id="m-tel">Trial window 8.0 s</span><span class="muted" id="m-tnote">Drive controller holds its last validated command for the duration of a trial.</span></div></div>
+    </div>
+
+    <div class="grid3">
+      <div class="panel">
+        <div class="ph"><span class="pt">Shadow chamber</span><span class="tag" id="sh-tag">Idle</span></div>
+        <table class="kv">
+          <tr><th>Process</th><td id="sh-proc">Not running</td></tr>
+          <tr><th>Isolation</th><td>Own address space · cores 1–3 · FIFO 20</td></tr>
+          <tr><th>Receiver code</th><td>librx, identical to drive controller</td></tr>
+          <tr><th>Frames processed</th><td class="mono" id="sh-fr">—</td></tr>
+          <tr><th>Complete commands</th><td class="mono" id="sh-cmd">—</td></tr>
+          <tr><th>Termination</th><td id="sh-term">—</td></tr>
+        </table>
+      </div>
+      <div class="panel">
+        <div class="ph"><span class="pt">Contract rules</span><span class="tag" id="cr-tag">Idle</span></div>
+        <table class="rules" id="cr-rules"></table>
+        <div class="note" id="cr-note">—</div>
+      </div>
+      <div class="panel">
+        <div class="ph"><span class="pt">Anomaly model</span><span class="tag" id="ml-tag">—</span></div>
+        <table class="kv">
+          <tr><th>Baseline</th><td id="ml-base">—</td></tr>
+          <tr><th>Candidate windows</th><td class="mono" id="ml-win">—</td></tr>
+          <tr><th>Anomalous windows</th><td class="mono" id="ml-anom">—</td></tr>
+        </table>
+        <div class="zrow"><div class="zl"><span>Largest deviation</span><span class="mono" id="ml-z">—</span></div>
+          <div class="zbar"><div class="zfill" id="ml-zfill"></div><div class="zlim" id="ml-zlim"><span>6σ limit</span></div></div>
+          <div class="zf muted" id="ml-feat">Features: message rates, heartbeat gap, speed-field volatility (1 s windows)</div></div>
+      </div>
+    </div>
+
+    <div class="grid-cv">
+      <div class="panel">
+        <div class="ph"><span class="pt">Wheel speed · last 120 s</span>
+          <span class="legend"><span class="lg lg-line"></span>Wheel rpm<span class="lg lg-trial"></span>Trial window<span class="lg lg-safe"></span>Safe hold (15 rpm)</span></div>
+        <div class="chart" id="m-chart"></div>
+      </div>
+      <div class="panel" id="vd-panel">
+        <div class="ph"><span class="pt">Last verdict</span><span class="pm mono" id="vd-when">—</span></div>
+        <div id="vd-body" class="vd-empty muted">No trial has completed on this vehicle since the server started.</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="ph"><span class="pt">Event log</span><span class="pm muted">UTC · newest first</span></div>
+      <table class="grid-t events" id="ev-table"><thead><tr><th style="width:110px">Time</th><th style="width:110px">Event</th><th>Detail</th></tr></thead><tbody></tbody></table>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ RELEASES -->
+<section id="v-releases" class="view hidden">
+  <div class="page-head">
+    <div><h1>Releases</h1><p class="desc">Telematics firmware builds. A release is never activated directly: the vehicle installs it, quarantines its traffic and runs it through the trial chamber first.</p></div>
+    <div class="head-meta"><span class="muted">Target vehicle</span> <span class="mono" id="r-veh">—</span></div>
+  </div>
+  <div class="panel flush">
+    <table class="grid-t" id="r-table"><thead><tr>
+      <th style="width:90px">Version</th><th style="width:190px">Build</th><th>Release notes</th>
+      <th style="width:170px">State on vehicle</th><th style="width:170px">Last decision</th><th style="width:220px"></th></tr></thead><tbody></tbody></table>
+  </div>
+  <div class="msg hidden" id="r-msg"></div>
+  <h2>Deployment history</h2>
+  <div class="panel flush">
+    <table class="grid-t" id="d-table"><thead><tr>
+      <th style="width:60px">#</th><th style="width:170px">Requested (UTC)</th><th style="width:130px">Vehicle</th><th style="width:90px">Version</th>
+      <th style="width:140px">Status</th><th style="width:170px">Updated (UTC)</th><th>Evidence</th></tr></thead><tbody></tbody></table>
+  </div>
+</section>
+
+<!-- ============================================================ EVIDENCE -->
+<section id="v-evidence" class="view hidden">
+  <div class="page-head">
+    <div><h1>Evidence</h1><p class="desc">One bundle per trial, produced on the vehicle, hashed with SHA-256 and signed with HMAC-SHA256 before upload. Signatures are re-verified every time a bundle is opened.</p></div>
+    <div class="head-meta"><span class="muted">Bundles</span> <span class="mono" id="e-count">0</span></div>
+  </div>
+  <div class="split">
+    <div class="panel flush">
+      <table class="grid-t sel" id="e-table"><thead><tr>
+        <th style="width:130px" class="nw">Received (UTC)</th><th style="width:110px">Vehicle</th><th style="width:84px">Candidate</th><th style="width:70px">From</th>
+        <th style="width:80px">Verdict</th><th>Decided by</th><th style="width:70px" class="r">Trial</th><th style="width:84px">Integrity</th></tr></thead><tbody></tbody></table>
+      <div class="empty-row muted hidden" id="e-empty">No evidence bundles yet.</div>
+    </div>
+    <div class="panel detail" id="e-detail"><div class="muted">Select a trial to inspect its evidence bundle.</div></div>
+  </div>
+</section>
+
+<!-- ============================================================ HEALTH -->
+<section id="v-health" class="view hidden">
+  <div class="page-head">
+    <div><h1>Vehicle Health</h1><p class="desc">Raw counters reported by the guard processes on the vehicle. Updated four times per second.</p></div>
+  </div>
+  <div class="grid2">
+    <div class="panel"><div class="ph"><span class="pt">Frame firewall</span></div><table class="kv" id="h-fw"></table></div>
+    <div class="panel"><div class="ph"><span class="pt">Wheel actuator · /dev/step0</span></div><table class="kv" id="h-wh"></table></div>
+    <div class="panel"><div class="ph"><span class="pt">Contract checker</span></div><table class="kv" id="h-ct"></table></div>
+    <div class="panel"><div class="ph"><span class="pt">Uplink</span></div><table class="kv" id="h-up"></table></div>
+  </div>
+</section>
+
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

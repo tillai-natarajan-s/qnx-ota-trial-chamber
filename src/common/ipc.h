@@ -11,6 +11,7 @@
 #define NAME_VERDICT   "otg_vd"
 #define NAME_GW        "otg_gw"
 #define NAME_CONTRACT  "otg_cd"
+#define NAME_EVIDENCE  "otg_ev"
 
 /* message types: must be > _IO_MAX so they never clash with I/O messages */
 #define MT_FRAME_BATCH  (_IO_MAX + 0x100)   /* uart_gw  -> firewall   */
@@ -22,6 +23,8 @@
 #define MT_CD_VERDICT   (_IO_MAX + 0x130)   /* verdictd -> contractd: contract result    */
 #define MT_SH_REPORT    (_IO_MAX + 0x110)   /* shadow   -> verdictd: trial progress    */
 #define MT_GW_GUARD     (_IO_MAX + 0x120)   /* verdictd -> uart_gw: ACCEPT/ROLLBACK    */
+#define MT_GW_UPDATE    (_IO_MAX + 0x121)   /* evidence -> uart_gw: release a version (OEM command) */
+#define MT_EV_EVENT     (_IO_MAX + 0x140)   /* verdictd/uart_gw -> evidence: lifecycle event */
 
 /* pulses */
 #define PULSE_FW_TRIAL  (_PULSE_CODE_MINAVAIL + 2)  /* firewall -> verdictd, value = packed version */
@@ -62,6 +65,28 @@ typedef struct {               /* verdictd -> uart_gw */
     uint8_t  cmd;              /* GC_ACCEPT / GC_ROLLBACK (proto.h) */
     uint8_t  vmajor, vminor, pad;
 } msg_guard_t;
+
+typedef struct {               /* evidence -> uart_gw */
+    uint16_t type;
+    uint16_t subtype;
+    uint8_t  vmajor, vminor, pad[2];
+} msg_update_t;
+
+/* lifecycle events -> evidence (store-and-forward to the OEM server) */
+enum { EV_OTA_START = 1, EV_TRIAL_START, EV_SHADOW, EV_VERDICT, EV_GUARD_SENT, EV_ROLLBACK,
+       EV_ACTIVE_NORMAL, EV_RELEASE_RX };
+typedef struct {
+    uint16_t type;             /* MT_EV_EVENT */
+    uint16_t subtype;
+    uint8_t  kind;             /* EV_* */
+    uint8_t  vmajor, vminor, vslot;
+    uint8_t  accept;           /* EV_VERDICT: 1 accept, 0 reject; EV_GUARD_SENT: GC_* */
+    uint8_t  signal;           /* EV_VERDICT: signal that killed the shadow, 0 if none */
+    uint8_t  pad[2];
+    uint32_t frames, cmds_ok, trial_ms;
+    char     reason[160];
+    char     contract[160];
+} msg_ev_t;
 
 typedef struct {               /* shadow -> verdictd */
     uint16_t type;
