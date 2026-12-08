@@ -87,6 +87,7 @@ typedef struct {
     uint8_t  mf;
     uint8_t  data[FRAME_MAX_DATA];
     uint64_t t_ns;               /* receive time, CLOCK_MONOTONIC ns (uart_gw) */
+    uint8_t  phase;              /* set by firewall for contractd: 0 = validated traffic, 1 = candidate */
 } frame_t;
 
 #define MF_INDEX(mf)  (((mf) >> 4) & 0x0F)

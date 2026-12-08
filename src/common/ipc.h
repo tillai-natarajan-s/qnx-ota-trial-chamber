@@ -10,6 +10,7 @@
 #define NAME_FIREWALL  "otg_fw"
 #define NAME_VERDICT   "otg_vd"
 #define NAME_GW        "otg_gw"
+#define NAME_CONTRACT  "otg_cd"
 
 /* message types: must be > _IO_MAX so they never clash with I/O messages */
 #define MT_FRAME_BATCH  (_IO_MAX + 0x100)   /* uart_gw  -> firewall   */
@@ -17,6 +18,8 @@
 #define MT_FW_SETMODE   (_IO_MAX + 0x102)   /* verdictd -> firewall   */
 #define MT_FW_SHADOW    (_IO_MAX + 0x103)   /* shadow   -> firewall: pull trial frames */
 #define MT_FW_STATUS    (_IO_MAX + 0x104)   /* anyone   -> firewall: read status       */
+#define MT_FW_CONTRACT  (_IO_MAX + 0x105)   /* contractd -> firewall: pull observer copy */
+#define MT_CD_VERDICT   (_IO_MAX + 0x130)   /* verdictd -> contractd: contract result    */
 #define MT_SH_REPORT    (_IO_MAX + 0x110)   /* shadow   -> verdictd: trial progress    */
 #define MT_GW_GUARD     (_IO_MAX + 0x120)   /* verdictd -> uart_gw: ACCEPT/ROLLBACK    */
 
@@ -68,6 +71,20 @@ typedef struct {               /* shadow -> verdictd */
     uint32_t last_req_id;
     uint8_t  vmajor, vminor, vslot, pad;
 } msg_report_t;
+
+typedef struct {               /* verdictd -> contractd */
+    uint16_t type;
+    uint16_t subtype;
+} msg_cd_t;
+
+typedef struct {               /* contractd -> verdictd */
+    uint32_t ok;               /* 1 = candidate satisfies the contract */
+    uint32_t hard;             /* 1 = a hard rule is already broken (early reject) */
+    uint32_t n_viol;
+    uint32_t cand_windows, anom_windows, base_windows, trained;
+    int32_t  worst_z_x10;
+    char     reason[128];
+} reply_contract_t;
 
 typedef struct {               /* reply to MT_FW_STATUS */
     uint32_t mode;

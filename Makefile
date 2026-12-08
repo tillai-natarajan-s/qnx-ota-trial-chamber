@@ -40,6 +40,8 @@ $(OUT)/firewall: src/firewall/main.c $(C)/fwpolicy.c $(C)/util.c $(HDRS)
 	$(CC) $(CFLAGS) -o $@ src/firewall/main.c $(C)/fwpolicy.c $(C)/util.c
 $(OUT)/shadow: src/shadow/main.c $(LIBRX) $(C)/util.c $(HDRS)
 	$(CC) $(CFLAGS) -o $@ src/shadow/main.c $(LIBRX) $(C)/util.c
+$(OUT)/contractd: src/contractd/main.c src/contractd/contract.c src/contractd/contract.h $(C)/fwpolicy.c $(C)/util.c $(HDRS)
+	$(CC) $(CFLAGS) -Isrc/contractd -o $@ src/contractd/main.c src/contractd/contract.c $(C)/fwpolicy.c $(C)/util.c -lm
 $(OUT)/verdictd: src/verdictd/main.c $(C)/fwpolicy.c $(C)/util.c $(HDRS)
 	$(CC) $(CFLAGS) -o $@ src/verdictd/main.c $(C)/fwpolicy.c $(C)/util.c
 
@@ -57,5 +59,8 @@ hosttest:
 	gcc -Wall -O2 -Isrc/common -o tests/fwpolicy_test tests/fwpolicy_test.c \
 	    $(C)/fwpolicy.c $(C)/frame.c $(C)/tbmsim.c
 	./tests/fwpolicy_test
+	gcc -Wall -O2 -Isrc/common -Isrc/contractd -o tests/contract_test tests/contract_test.c \
+	    src/contractd/contract.c $(C)/fwpolicy.c $(C)/frame.c $(C)/tbmsim.c -lm
+	./tests/contract_test
 
 .PHONY: all clean hosttest

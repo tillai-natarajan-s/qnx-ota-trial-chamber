@@ -38,9 +38,10 @@ int tbmsim_poll(tbmsim_t *s, uint64_t now, frame_t *out, int max)
     }
     if (now >= s->next_cs && n < max) {
         frame_t *f = mk(s, &out[n++], ID_CONN_STATUS, CS_LEN, 0x01);
-        put16(&f->data[0], 425);           /* 42.5 km/h */
+        /* v5 fault: legal values, but 10x message rate and a jumpy speed field */
+        put16(&f->data[0], s->version == 5 ? (uint16_t)(200 + (s->rc_count * 7919u + (uint32_t)(now / 20)) % 400u) : 425);
         f->data[2] = 87; f->data[3] = 1; f->data[4] = 36;
-        s->next_cs += 200;
+        s->next_cs += (s->version == 5) ? 20 : 200;
     }
     if (now >= s->next_us && n < max) {
         frame_t *f = mk(s, &out[n++], ID_UPDATE_STATUS, US_LEN, 0x01);
@@ -57,7 +58,10 @@ int tbmsim_poll(tbmsim_t *s, uint64_t now, frame_t *out, int max)
             frame_t *f = mk(s, &out[n++], ID_REMOTE_CMD, RC_LEN, (uint8_t)((i << 4) | RC_FRAMES));
             switch (i) {
             case 0: put32(&f->data[0], s->req_id); f->data[4] = 1; f->data[5] = 0; put16(&f->data[6], 80); break;
-            case 1: put16(&f->data[0], s->target_rpm); put16(&f->data[2], 30); f->data[4] = 0; break;
+            case 1:   /* v4 fault: structurally perfect, dangerous values (full speed, huge acceleration) */
+                put16(&f->data[0], s->version == 4 ? 120 : s->target_rpm);
+                put16(&f->data[2], s->version == 4 ? 500 : 30);
+                f->data[4] = 0; break;
             case 2: f->data[0] = 2; f->data[1] = 70; break;
             case 3: put32(&f->data[0], (uint32_t)(now - s->t0_ms)); break;
             }

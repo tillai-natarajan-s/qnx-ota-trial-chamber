@@ -7,7 +7,9 @@
 #include "proto.h"
 
 typedef struct {
-    int      version;          /* 1 = v1 good, 2 = v2 drops frame 2 of 0x1A2, 3 = v3 good */
+    int      version;          /* 1 = v1 good, 2 = v2 drops frame 2 of 0x1A2 (crashes librx), 3 = v3 good,
+                                  4 = v4 dangerous values (120 rpm, accel 500; no crash),
+                                  5 = v5 traffic drift (CONN_STATUS flood; all values legal) */
     int      drop_every;       /* v2: drop frame 2 in every Nth command (default 3) */
     uint64_t t0_ms, next_hb, next_cs, next_rc, next_us;
     uint8_t  seq[0x800];

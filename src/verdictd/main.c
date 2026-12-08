@@ -11,10 +11,14 @@
  * Actions: tell the firewall (MT_FW_SETMODE), tell the sender (MT_GW_GUARD
  * ACCEPT / ROLLBACK -> STM32 0x7E0), append one JSON line to the verdict log.
  *
- * contract_ok() is the hook for contractd (rules + ML anomaly model).
+ * Contract: contractd (rules + ML anomaly model) judges the candidate's raw
+ * traffic independently of the shadow. A hard rule violation rejects EARLY (does
+ * not wait for the window); the ML result and the final contract result are used
+ * at the end of the window. If contractd cannot be reached the candidate is
+ * rejected (fail-safe) unless started with -C.
  *
  * options: -t trial_ms (8000)  -n min_cmds (3)  -s shadow_path (./shadow)
- *          -o verdict_log (verdicts.jsonl)
+ *          -o verdict_log (verdicts.jsonl)  -C (no contract checker)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,11 +40,13 @@
 
 extern char **environ;
 
-static int trial_ms = 8000, min_cmds = 3;
+static int trial_ms = 8000, min_cmds = 3, use_contract = 1;
 static const char *shadow_path = "./shadow";
 static const char *log_path = "verdicts.jsonl";
 
-static int self_coid = -1, fw_coid = -1, gw_coid = -1;
+static int self_coid = -1, fw_coid = -1, gw_coid = -1, cd_coid = -1;
+static uint64_t t_next_cq;
+static char contract_note[160];
 
 /* trial state */
 static int      trial_active;
@@ -55,8 +61,15 @@ static int connect_lazy(int *coid, const char *name)
     return *coid;
 }
 
-/* hook for contractd: 1 = no contract violation observed */
-static int contract_ok(void) { return 1; }
+/* ask contractd; 0 on success */
+static int contract_query(reply_contract_t *r)
+{
+    if (connect_lazy(&cd_coid, NAME_CONTRACT) == -1) return -1;
+    msg_cd_t q = { MT_CD_VERDICT, 0 };
+    if (MsgSend(cd_coid, &q, sizeof q, r, sizeof *r) == -1) { name_close(cd_coid); cd_coid = -1; return -1; }
+    r->reason[sizeof r->reason - 1] = 0;
+    return 0;
+}
 
 static void *waiter(void *arg)
 {
@@ -101,10 +114,10 @@ static void log_verdict(const char *verdict, const char *reason)
     FILE *fp = fopen(log_path, "a");
     if (!fp) return;
     fprintf(fp, "{\"t_ms\":%llu,\"candidate\":\"%u.%u/%c\",\"verdict\":\"%s\",\"reason\":\"%s\","
-                "\"trial_ms\":%llu,\"frames\":%u,\"cmds_ok\":%u}\n",
+                "\"trial_ms\":%llu,\"frames\":%u,\"cmds_ok\":%u,\"contract\":\"%s\"}\n",
             (unsigned long long)now_ms(), cand.major, cand.minor, cand.slot ? 'B' : 'A',
             verdict, reason, (unsigned long long)(now_ms() - t_start),
-            last_rep.frames, last_rep.cmds_ok);
+            last_rep.frames, last_rep.cmds_ok, contract_note);
     fclose(fp);
 }
 
@@ -116,6 +129,7 @@ static void finish(int accept, const char *reason)
     LOG("verdictd", "VERDICT %s for v%u.%u/%c: %s  (frames=%u cmds_ok=%u after %llu ms)",
         accept ? "ACCEPT" : "REJECT", cand.major, cand.minor, cand.slot ? 'B' : 'A', reason,
         last_rep.frames, last_rep.cmds_ok, (unsigned long long)(now_ms() - t_start));
+    LOG("verdictd", "contract: %s", contract_note[0] ? contract_note : "(not consulted)");
     log_verdict(accept ? "ACCEPT" : "REJECT", reason);
     if (accept) {
         set_fw_mode(FW_ACTIVE_NEW, VERDICT_ACCEPT, cand);
@@ -132,13 +146,14 @@ typedef union { struct _pulse pulse; uint16_t type; msg_report_t rep; } vd_msg_t
 int main(int argc, char *argv[])
 {
     int c;
-    while ((c = getopt(argc, argv, "t:n:s:o:")) != -1) {
+    while ((c = getopt(argc, argv, "t:n:s:o:C")) != -1) {
         switch (c) {
         case 't': trial_ms = atoi(optarg); break;
         case 'n': min_cmds = atoi(optarg); break;
         case 's': shadow_path = optarg; break;
         case 'o': log_path = optarg; break;
-        default: fprintf(stderr, "usage: verdictd [-t trial_ms] [-n min_cmds] [-s shadow] [-o log]\n"); return 1;
+        case 'C': use_contract = 0; break;
+        default: fprintf(stderr, "usage: verdictd [-t trial_ms] [-n min_cmds] [-s shadow] [-o log] [-C]\n"); return 1;
         }
     }
     pin_to_cpus(0xEu);
@@ -155,8 +170,8 @@ int main(int argc, char *argv[])
     struct itimerspec its = { { 0, 100 * 1000000L }, { 0, 100 * 1000000L } };
     timer_settime(tid, 0, &its, NULL);
 
-    LOG("verdictd", "up: trial window %d ms, need %d complete commands, shadow=%s, log=%s",
-        trial_ms, min_cmds, shadow_path, log_path);
+    LOG("verdictd", "up: trial window %d ms, need %d complete commands, contract checker %s, shadow=%s, log=%s",
+        trial_ms, min_cmds, use_contract ? "ON" : "OFF", shadow_path, log_path);
 
     static vd_msg_t msg;
     for (;;) {
@@ -173,7 +188,9 @@ int main(int argc, char *argv[])
                                 (uint8_t)VER_MINOR(msg.pulse.value.sival_int),
                                 (uint8_t)VER_SLOT(msg.pulse.value.sival_int));
                 memset(&last_rep, 0, sizeof last_rep);
+                contract_note[0] = 0;
                 trial_active = 1;
+                t_next_cq = now_ms() + 600;
                 t_start = now_ms(); t_deadline = t_start + (uint64_t)trial_ms;
                 LOG("verdictd", "TRIAL start for v%u.%u/%c, starting shadow chamber",
                     cand.major, cand.minor, cand.slot ? 'B' : 'A');
@@ -194,13 +211,31 @@ int main(int argc, char *argv[])
                 break;
             }
             case PULSE_VD_TICK:
+                if (trial_active && use_contract && now_ms() >= t_next_cq && now_ms() < t_deadline) {
+                    t_next_cq = now_ms() + 500;                 /* early check: hard rule broken -> reject now */
+                    reply_contract_t r;
+                    if (contract_query(&r) == 0 && r.hard) {
+                        snprintf(contract_note, sizeof contract_note, "%s", r.reason);
+                        char why[160];
+                        snprintf(why, sizeof why, "contract violation: %s", r.reason);
+                        finish(0, why);
+                    }
+                }
                 if (trial_active && now_ms() >= t_deadline) {
+                    reply_contract_t r;
+                    int have = use_contract ? contract_query(&r) : 0;
+                    if (use_contract && have == 0) snprintf(contract_note, sizeof contract_note, "%s", r.reason);
                     if (last_rep.cmds_ok < (uint32_t)min_cmds) {
                         char why[96];
                         snprintf(why, sizeof why, "insufficient evidence: %u of %d complete commands", last_rep.cmds_ok, min_cmds);
                         finish(0, why);
-                    } else if (!contract_ok()) finish(0, "contract violation");
-                    else finish(1, "chamber survived the window, all commands complete, contract ok");
+                    } else if (use_contract && have != 0) {
+                        finish(0, "contract checker unreachable (fail-safe reject)");
+                    } else if (use_contract && !r.ok) {
+                        char why[160];
+                        snprintf(why, sizeof why, "contract violation: %s", r.reason);
+                        finish(0, why);
+                    } else finish(1, "chamber survived the window, all commands complete, contract ok");
                 }
                 if (t_normalize && now_ms() >= t_normalize) {
                     t_normalize = 0;

@@ -31,11 +31,12 @@
 
 #define QLEN  1024                     /* frames; ~3 s of traffic */
 #define SQLEN 512
+#define CQLEN 1024
 
 typedef struct { frame_t *buf; unsigned len, head, tail, drops; } ring_t;
 
-static frame_t dq_buf[QLEN], sq_buf[SQLEN];
-static ring_t dq = { dq_buf, QLEN, 0, 0, 0 }, sq = { sq_buf, SQLEN, 0, 0, 0 };
+static frame_t dq_buf[QLEN], sq_buf[SQLEN], cq_buf[CQLEN];
+static ring_t dq = { dq_buf, QLEN, 0, 0, 0 }, sq = { sq_buf, SQLEN, 0, 0, 0 }, cq = { cq_buf, CQLEN, 0, 0, 0 };
 
 static void r_put(ring_t *r, const frame_t *f)
 {
@@ -116,9 +117,10 @@ int main(void)
         case MT_FRAME_BATCH: {
             uint32_t n = msg.batch.n > BATCH_MAX ? BATCH_MAX : msg.batch.n;
             for (uint32_t i = 0; i < n; i++) {
+                frame_t cf = msg.batch.f[i];
                 switch (fwpol_ingest(&pol, &msg.batch.f[i])) {
-                case RT_DRIVE:  r_put(&dq, &msg.batch.f[i]); break;
-                case RT_SHADOW: r_put(&sq, &msg.batch.f[i]); break;
+                case RT_DRIVE:  r_put(&dq, &msg.batch.f[i]); cf.phase = 0; r_put(&cq, &cf); break;   /* contractd: validated traffic */
+                case RT_SHADOW: r_put(&sq, &msg.batch.f[i]); cf.phase = 1; r_put(&cq, &cf); break;   /* contractd: candidate traffic */
                 default: break;
                 }
                 if (pol.trial_started) {
@@ -156,6 +158,14 @@ int main(void)
             MsgReply(rcvid, EOK, &rep, offsetof(reply_pull_t, f) + rep.n * sizeof(frame_t));
             break;
         }
+        case MT_FW_CONTRACT: {                            /* contract checker pulls its observer copy */
+            uint32_t max = msg.pull.max ? msg.pull.max : BATCH_MAX;
+            if (max > BATCH_MAX) max = BATCH_MAX;
+            rep.n = 0; rep.mode = pol.mode; rep.safe_defaults = 0;
+            while (rep.n < max && r_get(&cq, &rep.f[rep.n])) rep.n++;
+            MsgReply(rcvid, EOK, &rep, offsetof(reply_pull_t, f) + rep.n * sizeof(frame_t));
+            break;
+        }
         case MT_FW_SETMODE: {
             ver_t v = ver_make(msg.setmode.vmajor, msg.setmode.vminor, msg.setmode.vslot);
             fw_mode_t old = pol.mode;
@@ -177,7 +187,7 @@ int main(void)
             st.rejected[0]  = pol.rejected.major;  st.rejected[1]  = pol.rejected.minor;
             st.rejected[2]  = pol.rejected.slot;   st.rejected[3]  = pol.rejected.valid;
             st.n_drive = pol.n_drive; st.n_shadow = pol.n_shadow; st.n_drop = pol.n_drop;
-            st.in_frames = in_frames; st.out_frames = out_frames; st.queue_drops = dq.drops + sq.drops;
+            st.in_frames = in_frames; st.out_frames = out_frames; st.queue_drops = dq.drops + sq.drops + cq.drops;
             MsgReply(rcvid, EOK, &st, sizeof st);
             break;
         default:
