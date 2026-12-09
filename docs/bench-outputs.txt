@@ -1,0 +1,123 @@
+STM32 BENCH OUTPUTS (Nucleo-F410RB, USART2 / ST-LINK VCP, COM15, 115200 8N1)
+Captured by Srikanth R S on 2026-12-09. Text copied from the terminal as pasted; nothing edited.
+Commands: decode_serial.py = frame decoder; ota_send.py = OTA sender. Both run in cmd.
+
+======================================================================
+1. A/B bootloader + v1 in slot A, after power cycle (decode_serial.py COM15 10)
+======================================================================
+Reading COM15 for 10 s ...
+bytes=3082 good_frames=190 bad_frames=0
+  0x100:  103 frames, seq gaps=0
+  0x1A2:   24 frames, seq gaps=0
+  0x1B0:   52 frames, seq gaps=0
+  0x1F0:   11 frames, seq gaps=0
+heartbeat: version=1.0 slot=0 health=0x03
+update status: state=3 (3=COMMITTED,2=PENDING) slot=0
+0x1A2 frames per command: [4, 4, 4, 4, 4, 4]
+command: target_rpm=60 accel=30
+0x1B0 rate ~ 5.2/s (v1: 5/s, v5: 50/s)
+RESULT: all frames valid (CRC/SOF/EOF OK)
+
+======================================================================
+2. OTA: v1 running, send v3 into slot B, trial boot (T7-T10)
+======================================================================
+> ota_send.py COM15 --info
+running slot A | active A | A=VALID B=EMPTY | trials 0 | variant v1
+
+> ota_send.py COM15 --slot 1 --version 3.0 --image v3_slotB.bin --reset
+image v3_slotB.bin: 15652 bytes, crc32 C1B3A7C5 -> slot B
+100%
+image verified and marked NEW - board resetting into trial boot
+
+> ota_send.py COM15 --info
+running slot B | active A | A=VALID B=PENDING | trials 1 | variant v3
+
+> decode_serial.py COM15 10
+bytes=3031 good_frames=187 bad_frames=0
+  0x100:  104 frames, seq gaps=0
+  0x1A2:   20 frames, seq gaps=0
+  0x1B0:   52 frames, seq gaps=0
+  0x1F0:   11 frames, seq gaps=0
+heartbeat: version=3.0 slot=1 health=0x03
+update status: state=2 (3=COMMITTED,2=PENDING) slot=1
+RESULT: all frames valid (CRC/SOF/EOF OK)
+
+======================================================================
+3. ROLLBACK (T11)
+======================================================================
+> ota_send.py COM15 --rollback
+ROLLBACK ok - board resetting
+> ota_send.py COM15 --info
+running slot A | active A | A=VALID B=INVALID | trials 0 | variant v1
+
+======================================================================
+4. ACCEPT / commit (T12)
+======================================================================
+> ota_send.py COM15 --slot 1 --version 3.0 --image v3_slotB.bin --reset
+image v3_slotB.bin: 15652 bytes, crc32 C1B3A7C5 -> slot B
+100%
+image verified and marked NEW - board resetting into trial boot
+> ota_send.py COM15 --accept
+ACCEPT ok - image committed
+> ota_send.py COM15 --info
+running slot B | active B | A=INVALID B=VALID | trials 0 | variant v3
+> decode_serial.py COM15 10        (clean re-run)
+bytes=3001 good_frames=185 bad_frames=0
+  0x100:  103 frames, seq gaps=0
+  0x1A2:   20 frames, seq gaps=0
+  0x1B0:   52 frames, seq gaps=0
+  0x1F0:   10 frames, seq gaps=0
+heartbeat: version=3.0 slot=1 health=0x03
+update status: state=3 (3=COMMITTED,2=PENDING) slot=1
+RESULT: all frames valid (CRC/SOF/EOF OK)
+
+======================================================================
+5. Auto-revert after 2 uncommitted boots (T13)
+======================================================================
+(power cycle -> default state, then:)
+> ota_send.py COM15 --slot 1 --version 3.0 --image v3_slotB.bin --reset
+image verified and marked NEW - board resetting into trial boot
+> ota_send.py COM15 --info
+running slot B | active A | A=VALID B=PENDING | trials 1 | variant v3
+(RESET button pressed once)
+> ota_send.py COM15 --info
+running slot B | active A | A=VALID B=PENDING | trials 2 | variant v3
+(RESET button pressed again; ACCEPT never sent)
+> ota_send.py COM15 --info
+running slot A | active A | A=VALID B=INVALID | trials 0 | variant v1
+   (reported by the user as the same output as expected; not pasted verbatim)
+
+======================================================================
+6. v2 fault family (FW_VARIANT 2, FW_FAULT n), flashed to slot A
+======================================================================
+--- v2b rate burst (FW_FAULT 2)
+bytes=3918 good_frames=246 bad_frames=0
+  0x100:  104 frames, seq gaps=0
+  0x1A2:   20 frames, seq gaps=0
+  0x1B0:  112 frames, seq gaps=0
+heartbeat: version=2.1 slot=0 ...   0x1B0 rate ~ 11.2/s
+RESULT: all frames valid
+
+--- v2c out-of-range value (FW_FAULT 3)
+bytes=2969 good_frames=183 bad_frames=0
+heartbeat: version=2.2 slot=0 ...   command: target_rpm=400 accel=30
+RESULT: all frames valid (CRC/SOF/EOF OK)
+
+--- v2d wrong sequence (FW_FAULT 4)
+bytes=3031 good_frames=187 bad_frames=0
+  0x100:  104 frames, seq gaps=11
+heartbeat: version=2.3 slot=0
+RESULT: all frames valid (CRC/SOF/EOF OK)
+
+--- v2e stuck/silent heartbeat (FW_FAULT 5)
+first capture:   0x100: 60 frames (stops partway), version=2.4
+re-run:          bytes=1634 good_frames=107 bad_frames=1  -> no 0x100 line at all;
+                 0x1A2 / 0x1B0 / 0x1F0 continue (bad frame = port-open glitch)
+
+--- v2f malformed length (FW_FAULT 6)
+bytes=3018 good_frames=181 bad_frames=5
+  0x100:   99 frames, seq gaps=5
+heartbeat: version=2.5 slot=0
+RESULT: some bad frames (5 frames with LEN=12, as designed)
+
+Note: v1-v5 telemetry variants were verified in an earlier session; their outputs were not kept verbatim.
