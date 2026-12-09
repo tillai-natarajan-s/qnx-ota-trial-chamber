@@ -29,6 +29,26 @@
 #error "FW_VARIANT must be 1..5"
 #endif
 
+/* ---- v2 fault family (only used when FW_VARIANT == 2) -------------------
+ *  FW_FAULT 1 (v2a)  missing frame : 0x1A2 frame 2 dropped every 3rd command (original v2)
+ *           2 (v2b)  rate burst    : 20 back-to-back 0x1B0 frames every 3 s
+ *           3 (v2c)  out-of-range  : 0x1A2 target_rpm = 400 (legal 0..120)
+ *           4 (v2d)  wrong sequence: heartbeat SEQ jumps by 7 every 10th frame
+ *           5 (v2e)  stuck/silent  : heartbeat stops 10 s after boot, rest continues
+ *           6 (v2f)  malformed len : every 20th heartbeat has LEN = 12 (legal 0..8)
+ */
+#ifndef FW_FAULT
+#define FW_FAULT            1
+#endif
+#if (FW_VARIANT == 2) && ((FW_FAULT < 1) || (FW_FAULT > 6))
+#error "FW_FAULT must be 1..6"
+#endif
+#if (FW_VARIANT == 2)
+#define FAULT_ON(n)         (FW_FAULT == (n))
+#else
+#define FAULT_ON(n)         (0)
+#endif
+
 /* Protocol constants */
 #define SOF                 0xA5
 #define EOF_BYTE            0x5A
@@ -40,9 +60,12 @@
 #define ID_UPDATE_STATUS    0x1F0
 
 #define VERSION_MAJOR       FW_VARIANT
+#if (FW_VARIANT == 2)
+#define VERSION_MINOR       (FW_FAULT - 1)     /* v2.0 = 2a ... v2.5 = 2f */
+#else
 #define VERSION_MINOR       0
+#endif
 const uint8_t ota_fw_variant = FW_VARIANT;
-
 
 #define UPD_IDLE            0
 #define UPD_DOWNLOADED      1
@@ -106,7 +129,12 @@ static uint8_t NextSequence(uint16_t id)
     switch (id)
     {
         case ID_HEARTBEAT:
+        {
+            static uint8_t hb_count = 0;
+            if (FAULT_ON(4) && (++hb_count % 10u) == 0u)
+                seq_heartbeat = (uint8_t)(seq_heartbeat + 7u);   /* v2d: SEQ jumps */
             return seq_heartbeat++;
+        }
 
         case ID_REMOTE_CMD:
             return seq_remote++;
@@ -199,6 +227,26 @@ static void SendHeartbeat(void)
     data[6] = 0x03;          /* application OK, link OK */
     data[7] = (uint8_t)ota_running_slot();
 
+#if (FW_VARIANT == 2) && (FW_FAULT == 6)
+    {
+        static uint8_t hb_n = 0;
+        if (++hb_n % 20u == 0u)
+        {
+            /* v2f: declare LEN = 12 but send 8 data bytes (valid CRC over what is sent) */
+            uint8_t f[17];
+            uint8_t k = 0;
+            f[k++] = SOF; f[k++] = (uint8_t)(ID_HEARTBEAT >> 8); f[k++] = (uint8_t)ID_HEARTBEAT;
+            f[k++] = 12; f[k++] = NextSequence(ID_HEARTBEAT); f[k++] = 0x01;
+            for (uint8_t i = 0; i < 8; i++) f[k++] = data[i];
+            uint16_t c = CRC16_CCITT_FALSE(&f[1], (uint16_t)(k - 1));
+            f[k++] = (uint8_t)(c >> 8); f[k++] = (uint8_t)c; f[k++] = EOF_BYTE;
+            if (HAL_UART_Transmit(&huart2, f, k, 100) != HAL_OK)
+                Error_Handler();
+            return;
+        }
+    }
+#endif
+
     if (SendFrame(ID_HEARTBEAT, 8, 0x01, data) != HAL_OK)
         Error_Handler();
 }
@@ -245,11 +293,7 @@ static void SendRemoteCommand(void)
     req_id++;
     rc_count++;
 
-#if (FW_VARIANT == 2)
-    int drop2 = (rc_count % V2_DROP_EVERY) == 0;
-#else
-    int drop2 = 0;
-#endif
+int drop2 = FAULT_ON(1) && ((rc_count % V2_DROP_EVERY) == 0);
 
     /* Frame 0: request ID, drive mode, eco flag, speed limit */
     data[0] = (uint8_t)req_id;
@@ -266,8 +310,9 @@ static void SendRemoteCommand(void)
 
     /* Frame 1: target RPM, acceleration, flags */
     memset(data, 0, sizeof(data));
-    data[0] = (uint8_t)CMD_TARGET_RPM;
-    data[1] = (uint8_t)(CMD_TARGET_RPM >> 8);
+    uint16_t target_rpm = FAULT_ON(3) ? 400u : (uint16_t)CMD_TARGET_RPM;   /* v2c: out of range */
+    data[0] = (uint8_t)target_rpm;
+    data[1] = (uint8_t)(target_rpm >> 8);
     data[2] = (uint8_t)CMD_ACCEL_RPM_S;
     data[3] = (uint8_t)(CMD_ACCEL_RPM_S >> 8);
     data[4] = 0;                                /* reverse off */
@@ -345,13 +390,24 @@ int main(void)
         if ((uint32_t)(now - last_heartbeat) >= HEARTBEAT_PERIOD_MS)
         {
             last_heartbeat = now;
-            SendHeartbeat();
+            if (!(FAULT_ON(5) && now > 10000u))     /* v2e: heartbeat goes silent after 10 s */
+                SendHeartbeat();
         }
 
         if ((uint32_t)(now - last_connection) >= CONN_PERIOD_MS)
         {
             last_connection = now;
             SendConnectionStatus();
+            if (FAULT_ON(2))                          /* v2b: burst of extra 0x1B0 every 3 s */
+            {
+                static uint32_t last_burst = 0;
+                if ((uint32_t)(now - last_burst) >= 3000u)
+                {
+                    last_burst = now;
+                    for (int b = 0; b < 20; b++)
+                        SendConnectionStatus();
+                }
+            }
         }
 
         if ((uint32_t)(now - last_remote) >= REMOTE_PERIOD_MS)

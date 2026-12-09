@@ -30,5 +30,18 @@ Tester: Srikanth R S. Board: Nucleo-F410RB, USART2 / ST-LINK VCP, 115200 8N1. Fr
 | T12 | Re-send v3, `--accept` | running B, active B, A=INVALID B=VALID, variant v3; heartbeat v3.0 slot 1, 0x1F0 state=3 (COMMITTED); 185 good frames, 0 bad on clean rerun (one bad frame seen on the first capture right after port open, not reproduced) |
 | T13 | Power-cycle, send v3 (PENDING, trials 1), RESET twice with no ACCEPT | after reset 1: running B, trials 2; after reset 2: running A, active A, A=VALID B=INVALID, trials 0, variant v1 (automatic fallback) |
 
+## 4. v2 fault family (FW_VARIANT 2, build-time FW_FAULT; heartbeat minor = fault - 1)
+
+| Test | Fault | Result (10 s capture, slot A, flashed from CubeIDE) |
+|---|---|---|
+| T14 | v2a missing frame (original v2) | verified earlier: 0x1A2 command frame 2 dropped every 3rd command |
+| T15 | v2b rate burst | v2.1; 0x1B0 = 112 frames (~11/s, normal 51); all frames valid |
+| T16 | v2c out-of-range value | v2.2; target_rpm = 400 (legal 0..120); all frames valid at protocol level |
+| T17 | v2d wrong sequence | v2.3; 0x100 seq gaps = 11 (SEQ jump every 10th heartbeat); other IDs clean |
+| T18 | v2e stuck/silent | v2.4; heartbeat stops 10 s after boot: 60 frames in first capture, then 0x100 absent while 0x1A2/0x1B0/0x1F0 continue |
+| T19 | v2f malformed length | v2.5; bad_frames = 5, 0x100 seq gaps = 5 (every 20th heartbeat has LEN = 12) |
+
+Note: on the first capture after opening the COM port a single bad frame / one seq gap per ID can appear (port-open glitch on the host side); a clean re-run shows 0.
+
 ## Known limitation
 Boot state lives in RTC backup registers (per Technical Report v2). A full power loss clears them; the board then boots slot A and the slot B image must be sent again.
