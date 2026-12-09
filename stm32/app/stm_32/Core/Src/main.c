@@ -16,6 +16,7 @@
 #include "main.h"
 #include "usart.h"
 #include "gpio.h"
+#include "ota_rx.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -40,15 +41,8 @@
 
 #define VERSION_MAJOR       FW_VARIANT
 #define VERSION_MINOR       0
+const uint8_t ota_fw_variant = FW_VARIANT;
 
-/* v1 runs from slot A; every update variant reports slot B */
-#if (FW_VARIANT == 1)
-#define ACTIVE_SLOT         0
-#define INITIAL_UPD_STATE   UPD_COMMITTED
-#else
-#define ACTIVE_SLOT         1
-#define INITIAL_UPD_STATE   UPD_PENDING
-#endif
 
 #define UPD_IDLE            0
 #define UPD_DOWNLOADED      1
@@ -102,8 +96,8 @@ static uint32_t req_id = 0;
 static uint32_t rc_count = 0;
 
 /* Update status tracking for event-triggered + periodic transmission */
-static uint8_t current_update_state = INITIAL_UPD_STATE;
-static uint8_t last_sent_update_state = INITIAL_UPD_STATE;
+static uint8_t current_update_state = UPD_IDLE;
+static uint8_t last_sent_update_state = UPD_IDLE;
 static uint8_t update_status_initialized = 0;
 
 /* Get the next sequence number for a message ID */
@@ -203,7 +197,7 @@ static void SendHeartbeat(void)
     data[5] = (uint8_t)(uptime >> 24);
 
     data[6] = 0x03;          /* application OK, link OK */
-    data[7] = ACTIVE_SLOT;
+    data[7] = (uint8_t)ota_running_slot();
 
     if (SendFrame(ID_HEARTBEAT, 8, 0x01, data) != HAL_OK)
         Error_Handler();
@@ -315,7 +309,7 @@ static void SendUpdateStatus(void)
     data[0] = current_update_state;
     data[1] = VERSION_MAJOR;
     data[2] = VERSION_MINOR;
-    data[3] = ACTIVE_SLOT;
+    data[3] = (uint8_t)ota_running_slot();
 
     if (SendFrame(ID_UPDATE_STATUS, 4, 0x01, data) != HAL_OK)
         Error_Handler();
@@ -333,6 +327,7 @@ int main(void)
 
     MX_GPIO_Init();
     MX_USART2_UART_Init();
+    ota_init();
 
     uint32_t last_heartbeat = HAL_GetTick();
     uint32_t last_connection = HAL_GetTick();
@@ -341,6 +336,10 @@ int main(void)
 
     while (1)
     {
+        ota_poll();
+        current_update_state = ota_update_state();
+        if (ota_session_active()) continue;   /* telemetry paused during transfer */
+
         uint32_t now = HAL_GetTick();
 
         if ((uint32_t)(now - last_heartbeat) >= HEARTBEAT_PERIOD_MS)
