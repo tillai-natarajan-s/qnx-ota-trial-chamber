@@ -1,0 +1,426 @@
+/*
+ * Telematics firmware (STM32F410RB) - variants v1..v5, selected at build time.
+ * Behaviour mirrors src/common/tbmsim.c.
+ *
+ *   FW_VARIANT 1 : known-good baseline (slot A, COMMITTED)
+ *   FW_VARIANT 2 : drops frame 2 of 0x1A2 on every 3rd command (receiver crash)
+ *   FW_VARIANT 3 : good update, all frames complete
+ *   FW_VARIANT 4 : "sneaky" - perfect frames, target 120 rpm / accel 500
+ *   FW_VARIANT 5 : "drift"  - legal values, 0x1B0 at 10x rate, jumpy speed
+ *
+ * Frame format:
+ * A5 | ID_H ID_L | LEN | SEQ | MF | DATA | CRC_H CRC_L | 5A
+ * CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF
+ */
+
+#include "main.h"
+#include "usart.h"
+#include "gpio.h"
+#include <stdint.h>
+#include <string.h>
+
+/* ---- Select the variant here (or pass -DFW_VARIANT=n in the build) ---- */
+#ifndef FW_VARIANT
+#define FW_VARIANT          1
+#endif
+
+#if (FW_VARIANT < 1) || (FW_VARIANT > 5)
+#error "FW_VARIANT must be 1..5"
+#endif
+
+/* Protocol constants */
+#define SOF                 0xA5
+#define EOF_BYTE            0x5A
+#define MAX_DATA            8
+
+#define ID_HEARTBEAT        0x100
+#define ID_REMOTE_CMD       0x1A2
+#define ID_CONN_STATUS      0x1B0
+#define ID_UPDATE_STATUS    0x1F0
+
+#define VERSION_MAJOR       FW_VARIANT
+#define VERSION_MINOR       0
+
+/* v1 runs from slot A; every update variant reports slot B */
+#if (FW_VARIANT == 1)
+#define ACTIVE_SLOT         0
+#define INITIAL_UPD_STATE   UPD_COMMITTED
+#else
+#define ACTIVE_SLOT         1
+#define INITIAL_UPD_STATE   UPD_PENDING
+#endif
+
+#define UPD_IDLE            0
+#define UPD_DOWNLOADED      1
+#define UPD_PENDING         2
+#define UPD_COMMITTED       3
+
+/* Timing */
+#define HEARTBEAT_PERIOD_MS 100
+#define REMOTE_PERIOD_MS    2000
+#define UPDATE_PERIOD_MS    1000
+#if (FW_VARIANT == 5)
+#define CONN_PERIOD_MS      20      /* v5 fault: 10x message rate */
+#else
+#define CONN_PERIOD_MS      200
+#endif
+
+/* Command values (same as tbmsim) */
+#if (FW_VARIANT == 4)
+#define CMD_TARGET_RPM      120     /* v4 fault: full speed ...        */
+#define CMD_ACCEL_RPM_S     500     /* ... and huge acceleration       */
+#else
+#define CMD_TARGET_RPM      60
+#define CMD_ACCEL_RPM_S     30
+#endif
+#define CMD_SPEED_LIMIT     80
+#define CMD_PROFILE_ID      2
+#define CMD_TORQUE_PCT      70
+#define V2_DROP_EVERY       3
+
+/* Function declarations */
+void SystemClock_Config(void);
+void Error_Handler(void);
+
+static uint16_t CRC16_CCITT_FALSE(const uint8_t *data, uint16_t len);
+static HAL_StatusTypeDef SendFrame(uint16_t id, uint8_t len,
+                                   uint8_t mf, const uint8_t *data);
+
+static void SendHeartbeat(void);
+static void SendConnectionStatus(void);
+static void SendRemoteCommand(void);
+static void SendUpdateStatus(void);
+
+/* Independent sequence counters for each message ID */
+static uint8_t seq_heartbeat = 0;
+static uint8_t seq_remote = 0;
+static uint8_t seq_connection = 0;
+static uint8_t seq_update = 0;
+
+/* Remote command counters */
+static uint32_t req_id = 0;
+static uint32_t rc_count = 0;
+
+/* Update status tracking for event-triggered + periodic transmission */
+static uint8_t current_update_state = INITIAL_UPD_STATE;
+static uint8_t last_sent_update_state = INITIAL_UPD_STATE;
+static uint8_t update_status_initialized = 0;
+
+/* Get the next sequence number for a message ID */
+static uint8_t NextSequence(uint16_t id)
+{
+    switch (id)
+    {
+        case ID_HEARTBEAT:
+            return seq_heartbeat++;
+
+        case ID_REMOTE_CMD:
+            return seq_remote++;
+
+        case ID_CONN_STATUS:
+            return seq_connection++;
+
+        case ID_UPDATE_STATUS:
+            return seq_update++;
+
+        default:
+            return 0;
+    }
+}
+
+/* CRC-16/CCITT-FALSE */
+static uint16_t CRC16_CCITT_FALSE(const uint8_t *data, uint16_t len)
+{
+    uint16_t crc = 0xFFFF;
+
+    for (uint16_t i = 0; i < len; i++)
+    {
+        crc ^= (uint16_t)data[i] << 8;
+
+        for (uint8_t bit = 0; bit < 8; bit++)
+        {
+            if (crc & 0x8000)
+                crc = (uint16_t)((crc << 1) ^ 0x1021);
+            else
+                crc = (uint16_t)(crc << 1);
+        }
+    }
+
+    return crc;
+}
+
+/* Construct and transmit one protocol frame */
+static HAL_StatusTypeDef SendFrame(uint16_t id,
+                                   uint8_t len,
+                                   uint8_t mf,
+                                   const uint8_t *data)
+{
+    uint8_t frame[17];
+    uint8_t index = 0;
+
+    if (len > MAX_DATA)
+        return HAL_ERROR;
+
+    frame[index++] = SOF;
+
+    /* ID is big-endian */
+    frame[index++] = (uint8_t)(id >> 8);
+    frame[index++] = (uint8_t)id;
+
+    frame[index++] = len;
+    frame[index++] = NextSequence(id);
+    frame[index++] = mf;
+
+    for (uint8_t i = 0; i < len; i++)
+        frame[index++] = data[i];
+
+    /* CRC covers ID through the final data byte */
+    uint16_t crc = CRC16_CCITT_FALSE(&frame[1], 5 + len);
+
+    frame[index++] = (uint8_t)(crc >> 8);
+    frame[index++] = (uint8_t)crc;
+
+    frame[index++] = EOF_BYTE;
+
+    return HAL_UART_Transmit(&huart2, frame, index, 100);
+}
+
+/*
+ * Heartbeat ID 0x100, period 100 ms
+ * DATA: 0 ver major, 1 ver minor, 2-5 uptime ms (LE), 6 health bits, 7 active slot
+ */
+static void SendHeartbeat(void)
+{
+    uint32_t uptime = HAL_GetTick();
+    uint8_t data[8] = {0};
+
+    data[0] = VERSION_MAJOR;
+    data[1] = VERSION_MINOR;
+
+    data[2] = (uint8_t)uptime;
+    data[3] = (uint8_t)(uptime >> 8);
+    data[4] = (uint8_t)(uptime >> 16);
+    data[5] = (uint8_t)(uptime >> 24);
+
+    data[6] = 0x03;          /* application OK, link OK */
+    data[7] = ACTIVE_SLOT;
+
+    if (SendFrame(ID_HEARTBEAT, 8, 0x01, data) != HAL_OK)
+        Error_Handler();
+}
+
+/*
+ * Connection status ID 0x1B0, period CONN_PERIOD_MS (200 ms; 20 ms on v5)
+ * DATA: 0-1 GPS speed x10 (LE), 2 link quality, 3 connected, 4 board temp, 5 reserved
+ */
+static void SendConnectionStatus(void)
+{
+    uint8_t data[6] = {0};
+
+#if (FW_VARIANT == 5)
+    /* v5 fault: legal range, but a jumpy speed field */
+    uint16_t gps_speed = (uint16_t)(200u + (rc_count * 7919u + HAL_GetTick() / 20u) % 400u);
+#else
+    uint16_t gps_speed = 425;
+#endif
+    uint8_t link_quality = 87;
+    uint8_t connected = 1;
+    int8_t temperature = 36;
+
+    data[0] = (uint8_t)gps_speed;
+    data[1] = (uint8_t)(gps_speed >> 8);
+    data[2] = link_quality;
+    data[3] = connected;
+    data[4] = (uint8_t)temperature;
+    data[5] = 0;
+
+    if (SendFrame(ID_CONN_STATUS, 6, 0x01, data) != HAL_OK)
+        Error_Handler();
+}
+
+/*
+ * Remote command ID 0x1A2, four frames every 2000 ms (MF 0x04,0x14,0x24,0x34)
+ * v2 fault: frame 2 is skipped on every V2_DROP_EVERY-th command. SEQ only
+ * advances for frames actually sent, so the gap is visible only as a missing
+ * frame index.
+ */
+static void SendRemoteCommand(void)
+{
+    uint8_t data[8] = {0};
+
+    req_id++;
+    rc_count++;
+
+#if (FW_VARIANT == 2)
+    int drop2 = (rc_count % V2_DROP_EVERY) == 0;
+#else
+    int drop2 = 0;
+#endif
+
+    /* Frame 0: request ID, drive mode, eco flag, speed limit */
+    data[0] = (uint8_t)req_id;
+    data[1] = (uint8_t)(req_id >> 8);
+    data[2] = (uint8_t)(req_id >> 16);
+    data[3] = (uint8_t)(req_id >> 24);
+    data[4] = 1;                                /* drive */
+    data[5] = 0;                                /* eco off */
+    data[6] = (uint8_t)CMD_SPEED_LIMIT;
+    data[7] = (uint8_t)(CMD_SPEED_LIMIT >> 8);
+
+    if (SendFrame(ID_REMOTE_CMD, 8, 0x04, data) != HAL_OK)
+        Error_Handler();
+
+    /* Frame 1: target RPM, acceleration, flags */
+    memset(data, 0, sizeof(data));
+    data[0] = (uint8_t)CMD_TARGET_RPM;
+    data[1] = (uint8_t)(CMD_TARGET_RPM >> 8);
+    data[2] = (uint8_t)CMD_ACCEL_RPM_S;
+    data[3] = (uint8_t)(CMD_ACCEL_RPM_S >> 8);
+    data[4] = 0;                                /* reverse off */
+
+    if (SendFrame(ID_REMOTE_CMD, 8, 0x14, data) != HAL_OK)
+        Error_Handler();
+
+    /* Frame 2: profile ID and torque percentage */
+    if (!drop2)
+    {
+        memset(data, 0, sizeof(data));
+        data[0] = CMD_PROFILE_ID;
+        data[1] = CMD_TORQUE_PCT;
+
+        if (SendFrame(ID_REMOTE_CMD, 8, 0x24, data) != HAL_OK)
+            Error_Handler();
+    }
+
+    /* Frame 3: sender timestamp */
+    memset(data, 0, sizeof(data));
+    uint32_t sender_time = HAL_GetTick();
+    data[0] = (uint8_t)sender_time;
+    data[1] = (uint8_t)(sender_time >> 8);
+    data[2] = (uint8_t)(sender_time >> 16);
+    data[3] = (uint8_t)(sender_time >> 24);
+
+    if (SendFrame(ID_REMOTE_CMD, 8, 0x34, data) != HAL_OK)
+        Error_Handler();
+}
+
+/*
+ * Update status ID 0x1F0, on state change + every 1000 ms
+ * DATA: 0 update state, 1 version major, 2 version minor, 3 active slot
+ */
+static void SendUpdateStatus(void)
+{
+    uint8_t data[4] = {0};
+
+    data[0] = current_update_state;
+    data[1] = VERSION_MAJOR;
+    data[2] = VERSION_MINOR;
+    data[3] = ACTIVE_SLOT;
+
+    if (SendFrame(ID_UPDATE_STATUS, 4, 0x01, data) != HAL_OK)
+        Error_Handler();
+
+    last_sent_update_state = current_update_state;
+    update_status_initialized = 1;
+}
+
+/* Main application */
+int main(void)
+{
+    HAL_Init();
+
+    SystemClock_Config();
+
+    MX_GPIO_Init();
+    MX_USART2_UART_Init();
+
+    uint32_t last_heartbeat = HAL_GetTick();
+    uint32_t last_connection = HAL_GetTick();
+    uint32_t last_remote = HAL_GetTick();
+    uint32_t last_update = HAL_GetTick();
+
+    while (1)
+    {
+        uint32_t now = HAL_GetTick();
+
+        if ((uint32_t)(now - last_heartbeat) >= HEARTBEAT_PERIOD_MS)
+        {
+            last_heartbeat = now;
+            SendHeartbeat();
+        }
+
+        if ((uint32_t)(now - last_connection) >= CONN_PERIOD_MS)
+        {
+            last_connection = now;
+            SendConnectionStatus();
+        }
+
+        if ((uint32_t)(now - last_remote) >= REMOTE_PERIOD_MS)
+        {
+            last_remote = now;
+            SendRemoteCommand();
+        }
+
+        if (!update_status_initialized ||
+            (current_update_state != last_sent_update_state) ||
+            ((uint32_t)(now - last_update) >= UPDATE_PERIOD_MS))
+        {
+            last_update = now;
+            SendUpdateStatus();
+        }
+    }
+}
+
+/* Clock configuration from your supplied main.c */
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+    __HAL_RCC_PWR_CLK_ENABLE();
+
+    __HAL_PWR_VOLTAGESCALING_CONFIG(
+        PWR_REGULATOR_VOLTAGE_SCALE1
+    );
+
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+    RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+    RCC_OscInitStruct.HSICalibrationValue =
+        RCC_HSICALIBRATION_DEFAULT;
+
+    RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+    RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+    RCC_OscInitStruct.PLL.PLLM = 16;
+    RCC_OscInitStruct.PLL.PLLN = 320;
+    RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV4;
+    RCC_OscInitStruct.PLL.PLLQ = 7;
+
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+        Error_Handler();
+
+    RCC_ClkInitStruct.ClockType =
+        RCC_CLOCKTYPE_HCLK |
+        RCC_CLOCKTYPE_SYSCLK |
+        RCC_CLOCKTYPE_PCLK1 |
+        RCC_CLOCKTYPE_PCLK2;
+
+    RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
+    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+
+    if (HAL_RCC_ClockConfig(
+            &RCC_ClkInitStruct,
+            FLASH_LATENCY_2) != HAL_OK)
+        Error_Handler();
+}
+
+/* Stop here if a hardware or UART error occurs */
+void Error_Handler(void)
+{
+    __disable_irq();
+
+    while (1)
+    {
+    }
+}
