@@ -349,10 +349,21 @@ function drawChart(el) {
   });
   g += `<line x1="${L}" x2="${W - R}" y1="${Y(15)}" y2="${Y(15)}" stroke="#5b636c" stroke-dasharray="4 4"/>`;
   // verdict markers
-  S.events.filter((e) => e.kind === "verdict" && e.server_ms >= t0).forEach((e) => {
+  // labels are stacked in rows so close verdicts never overlap
+  const rows = [];                                   // per row: [left, right] pixel spans already used
+  S.events.filter((e) => e.kind === "verdict" && e.server_ms >= t0)
+    .sort((a, b) => a.server_ms - b.server_ms).forEach((e) => {
     const x = X(e.server_ms), ok = !!e.data?.accept;
+    const txt = `${ok ? "ACCEPT" : "REJECT"} ${e.version || ""}`;
+    const w = txt.length * 6.6 + 6;
+    const right = x > W - R - w;
+    const a = right ? x - 4 - w : x + 4, b = a + w;
+    let r = 0;
+    while (rows[r] && rows[r].some(([p, q]) => a < q && b > p)) r++;
+    (rows[r] = rows[r] || []).push([a, b]);
+    const ty = T + 11 + r * 13;
     g += `<line x1="${x}" x2="${x}" y1="${T}" y2="${T + ph}" stroke="${ok ? "#46b281" : "#e0574f"}" stroke-width="1.5"/>`
-       + `<text x="${x > W - R - 110 ? x - 4 : x + 4}" y="${T + 11}" text-anchor="${x > W - R - 110 ? "end" : "start"}" style="fill:${ok ? "#46b281" : "#e0574f"}">${ok ? "ACCEPT" : "REJECT"} ${esc(e.version || "")}</text>`;
+       + `<text x="${right ? x - 4 : x + 4}" y="${ty}" text-anchor="${right ? "end" : "start"}" style="fill:${ok ? "#46b281" : "#e0574f"}">${esc(txt)}</text>`;
   });
   // line (gaps when the link was down)
   let d = "", prev = null;
