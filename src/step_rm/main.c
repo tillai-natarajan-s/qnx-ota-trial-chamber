@@ -13,7 +13,7 @@
  *
  * Back-ends:
  *   SIM (x86_64 VM)  : pulses are counted and timestamped, no pins touched
- *   GPIO (Pi 5)      : STEP=GPIO17, DIR=GPIO27, EN=GPIO22 (active low)  [Pi bring-up]
+ *   GPIO (Pi 5)      : STEP=GPIO17, DIR=GPIO27, EN=GPIO22 (active low); -b rio|util, -B rp1_base, -T selftest
  *
  * Watchdog: no DCMD_STEP_SET for 50 ms -> safe state (ramp to hold speed).
  *
@@ -60,13 +60,101 @@ static void hw_dir(int d)              { (void)d; }
 static void hw_enable(int e)           { (void)e; }
 static void hw_pulse(void)             { /* counted by caller */ }
 #else
-/* Pi 5 GPIO back-end - completed during Pi bring-up (Dec 12).
- * Plan: gpio-rp1 interface from the QNX Pi 5 BSP, or direct RP1 register
- * access via mmap_device_memory() if per-pulse latency is too high. */
-static int  hw_init(void)              { LOG("step_rm", "GPIO back-end not implemented yet - build with SIM=1"); return -1; }
-static void hw_dir(int d)              { (void)d; }
-static void hw_enable(int e)           { (void)e; }
-static void hw_pulse(void)             { }
+/*
+ * Pi 5 GPIO back-end (RP1). STEP=GPIO17, DIR=GPIO27, EN=GPIO22 (A4988 ENABLE is active low).
+ *
+ * Two modes, picked with -b:
+ *   rio  (default) pins are configured once with the BSP utility `gpio-rp1` (documented in the
+ *        QNX SDP 8.0 Pi 5 BSP guide), then toggled by writing the RP1 SYS_RIO0 set/clear registers
+ *        through mmap_device_memory(). A pulse is two 32-bit writes (~1-2 us each over PCIe).
+ *   util every edge spawns `gpio-rp1 set N dh|dl`. Far too slow for real stepping (a few edges/s)
+ *        but proves wiring and pin numbers with nothing but the BSP. Use with -H 2 style low rates.
+ *
+ * RP1 register map (RP1 peripherals datasheet, 0x4000_0000 in RP1 space; the QNX BSP i2c driver
+ * uses 0x1f00074000 for RP1 I2C1 at 0x40074000, so the RP1 window base on QNX is 0x1f00000000):
+ *   SYS_RIO0   base + 0xE0000 : +0x00 OUT, +0x04 OE, +0x08 IN; atomic SET alias +0x2000, CLR +0x3000
+ * If `step_rm -T` does not move the pin, run `gpio-rp1 get 17` while it runs and adjust with -B.
+ */
+#include <sys/mman.h>
+#include <stdint.h>
+#define PIN_STEP 17
+#define PIN_DIR  27
+#define PIN_EN   22
+#define RIO_OFF  0xE0000ull
+#define RIO_OUT  0x00u
+#define RIO_OE   0x04u
+#define RIO_IN   0x08u
+#define RIO_SET  0x2000u
+#define RIO_CLR  0x3000u
+
+static int       hw_mode_rio = 1;
+static uint64_t  rp1_base = 0x1f00000000ull;
+static volatile uint32_t *rio;
+static int       last_dir = -1, last_en = -1;
+
+static void gpio_cmd(const char *args)       /* e.g. "set 17 op pn dl" */
+{
+    char cmd[96];
+    snprintf(cmd, sizeof cmd, "gpio-rp1 %s", args);
+    int rc = system(cmd);
+    if (rc != 0) LOG("step_rm", "'%s' failed (rc=%d)", cmd, rc);
+}
+static void pin_level(int pin, int hi)
+{
+    if (rio) { rio[((hi ? RIO_SET : RIO_CLR) + RIO_OUT) / 4] = 1u << pin; return; }
+    char a[32]; snprintf(a, sizeof a, "set %d %s", pin, hi ? "dh" : "dl"); gpio_cmd(a);
+}
+static int hw_init(void)
+{
+    /* outputs, no pull, driven to the safe idle level: STEP low, DIR fwd, driver DISABLED (EN high) */
+    gpio_cmd("set 17 op pn dl");
+    gpio_cmd("set 27 op pn dl");
+    gpio_cmd("set 22 op pn dh");
+    if (hw_mode_rio) {
+        void *m = mmap_device_memory(NULL, 0x4000, PROT_READ | PROT_WRITE | PROT_NOCACHE, 0,
+                                     rp1_base + RIO_OFF);
+        if (m == MAP_FAILED) {
+            LOG("step_rm", "mmap RP1 RIO @0x%llx failed: %s (run as root; check -B)",
+                (unsigned long long)(rp1_base + RIO_OFF), strerror(errno));
+            return -1;
+        }
+        rio = (volatile uint32_t *)m;
+        /* make sure our three pins are outputs in the RIO block as well */
+        rio[(RIO_SET + RIO_OE) / 4] = (1u << PIN_STEP) | (1u << PIN_DIR) | (1u << PIN_EN);
+        LOG("step_rm", "RP1 RIO back-end: STEP=GPIO%d DIR=GPIO%d EN=GPIO%d (base 0x%llx)",
+            PIN_STEP, PIN_DIR, PIN_EN, (unsigned long long)rp1_base);
+    } else {
+        LOG("step_rm", "gpio-rp1 utility back-end (slow, wiring test only)");
+    }
+    return 0;
+}
+static void hw_dir(int d)
+{
+    if (d == last_dir) return;
+    last_dir = d; pin_level(PIN_DIR, d);
+}
+static void hw_enable(int e)
+{
+    if (e == last_en) return;
+    last_en = e; pin_level(PIN_EN, !e);          /* active low */
+}
+static void hw_pulse(void)
+{
+    pin_level(PIN_STEP, 1);
+    if (rio) nanospin_ns(2000);                  /* A4988 needs >= 1 us high */
+    pin_level(PIN_STEP, 0);
+}
+/* -T: toggle STEP 10x at 2 Hz so you can see it on an LED / scope / `gpio-rp1 get 17` */
+static void hw_selftest(void)
+{
+    for (int i = 0; i < 10; i++) {
+        pin_level(PIN_STEP, 1); usleep(250000);
+        if (!rio) printf("STEP high\n"); else printf("STEP high (IN=0x%08x)\n", rio[RIO_IN / 4]);
+        pin_level(PIN_STEP, 0); usleep(250000);
+        if (rio) printf("STEP low  (IN=0x%08x)\n", rio[RIO_IN / 4]);
+        fflush(stdout);
+    }
+}
 #endif
 
 /* ------------------------------------------------------------ statistics */
@@ -275,12 +363,23 @@ int main(int argc, char *argv[])
 {
     st.hold = 400; st.accel = 3200; st.enable = 1;
     long clk_ns = 100000; int c;
-    while ((c = getopt(argc, argv, "H:A:c:q")) != -1) {
+#ifndef SIM
+    int selftest = 0;
+    const char *optstr = "H:A:c:qb:B:T";
+#else
+    const char *optstr = "H:A:c:q";
+#endif
+    while ((c = getopt(argc, argv, optstr)) != -1) {
         switch (c) {
         case 'H': st.hold = (uint32_t)atoi(optarg); break;
         case 'A': st.accel = (uint32_t)atoi(optarg); break;
         case 'c': clk_ns = atol(optarg); break;
         case 'q': quiet = 1; break;
+#ifndef SIM
+        case 'b': hw_mode_rio = strcmp(optarg, "util") != 0; break;
+        case 'B': rp1_base = strtoull(optarg, NULL, 0); break;
+        case 'T': selftest = 1; break;
+#endif
         default: fprintf(stderr, "usage: step_rm [-H hold_sps] [-A accel] [-c clock_ns] [-q]\n"); return 1;
         }
     }
@@ -294,6 +393,9 @@ int main(int argc, char *argv[])
         LOG("step_rm", "ClockPeriod not available here (%s): running at default timer resolution", strerror(errno));
 
     if (hw_init() == -1) return 1;
+#ifndef SIM
+    if (selftest) { hw_selftest(); pin_level(PIN_EN, 1); return 0; }
+#endif
 
     dispatch_t *dpp = dispatch_create();
     if (!dpp) { perror("dispatch_create"); return 1; }

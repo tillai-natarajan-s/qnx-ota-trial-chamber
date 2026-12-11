@@ -50,7 +50,7 @@ typedef struct {
         uint32_t windows, anom;
         double   worst_z;
         int      worst_feat;
-        uint64_t last_hb_ns, last_cmd_ns;
+        uint64_t last_hb_ns, last_cmd_ns, first_any_ns, last_any_ns;
         uint8_t  last_seq[4]; int seq_valid[4];
         int      cmd_expect;           /* 0 = no command in progress, else next frame index */
         uint32_t cmd_n;

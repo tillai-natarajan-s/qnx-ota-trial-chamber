@@ -17,6 +17,7 @@
 #include "usart.h"
 #include "gpio.h"
 #include "ota_rx.h"
+#include "pi_link.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -34,7 +35,7 @@
  *           2 (v2b)  rate burst    : 20 back-to-back 0x1B0 frames every 3 s
  *           3 (v2c)  out-of-range  : 0x1A2 target_rpm = 400 (legal 0..120)
  *           4 (v2d)  wrong sequence: heartbeat SEQ jumps by 7 every 10th frame
- *           5 (v2e)  stuck/silent  : heartbeat stops 10 s after boot, rest continues
+ *           5 (v2e)  stuck/silent  : heartbeat stops 4 s after boot, rest continues
  *           6 (v2f)  malformed len : every 20th heartbeat has LEN = 12 (legal 0..8)
  */
 #ifndef FW_FAULT
@@ -204,7 +205,9 @@ static HAL_StatusTypeDef SendFrame(uint16_t id,
 
     frame[index++] = EOF_BYTE;
 
-    return HAL_UART_Transmit(&huart2, frame, index, 100);
+    HAL_StatusTypeDef st = HAL_UART_Transmit(&huart2, frame, index, 100);
+    pi_link_tx(frame, index);                 /* same bytes to the Pi on USART1 */
+    return st;
 }
 
 /*
@@ -242,6 +245,7 @@ static void SendHeartbeat(void)
             f[k++] = (uint8_t)(c >> 8); f[k++] = (uint8_t)c; f[k++] = EOF_BYTE;
             if (HAL_UART_Transmit(&huart2, f, k, 100) != HAL_OK)
                 Error_Handler();
+            pi_link_tx(f, k);
             return;
         }
     }
@@ -373,6 +377,7 @@ int main(void)
     MX_GPIO_Init();
     MX_USART2_UART_Init();
     ota_init();
+    pi_link_init(VERSION_MAJOR, VERSION_MINOR);   /* USART1: Pi link + 0x7E0 guard commands */
 
     uint32_t last_heartbeat = HAL_GetTick();
     uint32_t last_connection = HAL_GetTick();
@@ -382,6 +387,7 @@ int main(void)
     while (1)
     {
         ota_poll();
+        pi_link_poll();                       /* apply ACCEPT / ROLLBACK from the Pi */
         current_update_state = ota_update_state();
         if (ota_session_active()) continue;   /* telemetry paused during transfer */
 
@@ -390,7 +396,7 @@ int main(void)
         if ((uint32_t)(now - last_heartbeat) >= HEARTBEAT_PERIOD_MS)
         {
             last_heartbeat = now;
-            if (!(FAULT_ON(5) && now > 10000u))     /* v2e: heartbeat goes silent after 10 s */
+            if (!(FAULT_ON(5) && now > 4000u))      /* v2e: heartbeat goes silent 4 s after boot (inside the 8 s trial) */
                 SendHeartbeat();
         }
 

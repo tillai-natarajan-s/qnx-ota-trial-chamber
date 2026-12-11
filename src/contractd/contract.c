@@ -149,6 +149,8 @@ static void rules(contract_t *c, const frame_t *f)
 {
     int slot = id_slot(f->id);
     c->c.frames++;
+    if (!c->c.first_any_ns) c->c.first_any_ns = f->t_ns;
+    c->c.last_any_ns = f->t_ns;
     if (slot < 0) { viol(c, "R8 unknown frame id 0x%03X", f->id); return; }
 
     if (c->c.seq_valid[slot] && (uint8_t)(f->seq - c->c.last_seq[slot]) != 1) c->c.seqgap++;
@@ -234,12 +236,19 @@ void ct_result(const contract_t *c, ct_result_t *r)
     r->cand_windows = c->c.windows;
     r->anom_windows = c->c.anom;
     r->worst_z = c->c.worst_z;
-    r->n_viol = c->c.n_hard + (c->c.hb_bad > 2) + (c->c.seqgap > 1 + c->c.frames / 100);
+    /* R1: a heartbeat that STOPS never produces a late interval, so check the
+     * silence against the newest candidate frame (other ids keep arriving). */
+    uint32_t hb_bad = c->c.hb_bad;
+    {
+        uint64_t ref = c->c.last_hb_ns ? c->c.last_hb_ns : c->c.first_any_ns;
+        if (ref && c->c.last_any_ns > ref && (c->c.last_any_ns - ref) > 500000000ull) hb_bad += 3;
+    }
+    r->n_viol = c->c.n_hard + (hb_bad > 2) + (c->c.seqgap > 1 + c->c.frames / 100);
 
-    int soft_hb  = c->c.hb_bad > 2;
+    int soft_hb  = hb_bad > 2;
     int soft_seq = c->c.seqgap > 1 + c->c.frames / 100;
     r->hard = c->c.n_hard > 0 || soft_hb || soft_seq;
-    r->ml_fail = r->trained && c->c.windows >= 2 && c->c.anom >= 2 && c->c.anom * 10 >= c->c.windows * 3;
+    r->ml_fail = r->trained && c->c.windows >= 2 && c->c.anom >= 2 && c->c.anom * 10 >= c->c.windows * 2;   /* >=2 windows and >=20%: catches bursts */
     r->ok = !r->hard && !r->ml_fail;
 
     if (c->c.n_hard > 0) {
@@ -248,7 +257,7 @@ void ct_result(const contract_t *c, ct_result_t *r)
         else
             snprintf(r->reason, sizeof r->reason, "%s", c->c.first[0]);
     } else if (soft_hb) {
-        snprintf(r->reason, sizeof r->reason, "R1 heartbeat cadence broken (%u bad intervals)", c->c.hb_bad);
+        snprintf(r->reason, sizeof r->reason, "R1 heartbeat cadence broken (%u bad intervals)", hb_bad);
     } else if (soft_seq) {
         snprintf(r->reason, sizeof r->reason, "sequence gaps: %u lost frames of %u", c->c.seqgap, c->c.frames);
     } else if (r->ml_fail) {

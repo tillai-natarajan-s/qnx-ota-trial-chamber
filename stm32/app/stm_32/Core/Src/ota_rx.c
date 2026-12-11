@@ -20,6 +20,7 @@
 #include "usart.h"
 #include "ota_rx.h"
 #include "boot_ctl.h"
+#include "pi_link.h"
 #include <string.h>
 
 extern const uint8_t ota_fw_variant;
@@ -299,7 +300,9 @@ void ota_poll(void)
     while (ring_get(&b)) {
         pbyte_ms = HAL_GetTick();
         switch (pstate) {
-        case 0: if (b == OTA_SOF) pstate = 1; break;
+        case 0: if (b == OTA_SOF) pstate = 1;
+                else pi_link_feed_vcp(b);          /* between OTA frames: 0x7E0 guard command from the laptop */
+                break;
         case 1: ptype = b; pstate = 2; break;
         case 2: plen = b; pstate = 3; break;
         case 3: plen |= (uint16_t)((uint16_t)b << 8); pidx = 0;

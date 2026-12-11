@@ -77,6 +77,9 @@ hosttest:
 	    src/contractd/contract.c $(C)/fwpolicy.c $(C)/frame.c $(C)/tbmsim.c -lm
 	./tests/contract_test
 	gcc -Wall -O2 -Isrc/common -Isrc/evidence -o tests/record_test tests/record_test.c src/evidence/record.c $(C)/sha256.c
+	gcc -Wall -O2 -Isrc/common -Istm32/app/stm_32/Core/Inc -o tests/guard_rx_test tests/guard_rx_test.c \
+	    stm32/app/stm_32/Core/Src/guard_rx.c $(C)/frame.c
+	./tests/guard_rx_test
 	python3 tests/verify_bundle.py $$(./tests/record_test otg-demo-key) otg-demo-key
 
 .PHONY: all clean hosttest baseline

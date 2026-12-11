@@ -18,3 +18,9 @@ tests/record_test
 tests/record_test.exe
 tests/bundle.json
 *.db
+stm32/**/Debug/
+stm32/**/Release/
+*.o
+*.d
+*.su
+*.cyclo
